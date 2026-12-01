@@ -1,0 +1,507 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import test from 'node:test';
+import { createApp } from '../src/server.js';
+
+async function fixture(t, options = {}) {
+  const app = createApp({
+    dbPath: ':memory:',
+    tokenSecret: 'test-secret-with-sufficient-length',
+    ...options
+  });
+  app.server.listen(0, '127.0.0.1');
+  await once(app.server, 'listening');
+  t.after(async () => {
+    await new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve()));
+    app.db.close();
+  });
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  async function request(path, { method = 'GET', token, body } = {}) {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body ? { 'content-type': 'application/json' } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    return { status: response.status, data: await response.json() };
+  }
+  async function login(username, password) {
+    const result = await request('/api/auth/login', {
+      method: 'POST', body: { username, password }
+    });
+    assert.equal(result.status, 200);
+    return result.data.token;
+  }
+  return { ...app, request, login };
+}
+
+test('check-in deducts one session atomically, rejects duplicates, and occupancy expires after 90 minutes', async (t) => {
+  const app = await fixture(t);
+  const memberToken = await app.login('member', 'Member123!');
+  const gym = app.db.prepare('SELECT qr_token FROM gyms WHERE id = ?').get('demo-gym');
+
+  const accepted = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gym.qr_token }
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.data.approved, true);
+  assert.equal(accepted.data.remaining_sessions, 11);
+  const feed = await app.request('/api/checkins/recent', { token: await app.login('reception', 'Reception123!') });
+  assert.equal(feed.data.attempts[0].package_name, 'اشتراك ١٢ حصة');
+  assert.equal(feed.data.attempts[0].remaining_sessions, 11);
+
+  const duplicate = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gym.qr_token }
+  });
+  assert.equal(duplicate.status, 409);
+  assert.match(duplicate.data.reason, /٣٠ دقيقة/);
+  assert.equal(app.db.prepare('SELECT remaining_sessions FROM subscriptions WHERE id = ?')
+    .get('demo-subscription').remaining_sessions, 11);
+
+  const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  app.db.prepare('UPDATE checkins SET checked_in_at = ?').run(ago(31));
+  const secondArrival = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gym.qr_token }
+  });
+  assert.equal(secondArrival.status, 200);
+  assert.equal(secondArrival.data.remaining_sessions, 10);
+  const occupancyNow = await app.request('/api/occupancy', { token: memberToken });
+  assert.equal(occupancyNow.data.occupancy, 2);
+
+  app.db.prepare('UPDATE subscriptions SET remaining_sessions = 0 WHERE id = ?').run('demo-subscription');
+  const noSessions = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gym.qr_token }
+  });
+  assert.equal(noSessions.status, 409);
+  assert.match(noSessions.data.reason, /لا توجد حصص/);
+
+  app.db.prepare('UPDATE checkins SET checked_in_at = ?').run(ago(91));
+  const occupancy = await app.request('/api/occupancy', { token: memberToken });
+  assert.equal(occupancy.data.occupancy, 0);
+});
+
+test('member attendance history is limited to the authenticated member', async (t) => {
+  const app = await fixture(t);
+  const member = await app.login('member', 'Member123!');
+  const owner = await app.login('owner', 'Owner123!');
+  const qr = await app.request('/api/auth/me', { token: member });
+  assert.equal(qr.data.user.role, 'member');
+  const history = await app.request('/api/checkins/mine', { token: member });
+  assert.equal(history.status, 200);
+  assert.deepEqual(history.data.checkins, []);
+  const denied = await app.request('/api/checkins/mine', { token: owner });
+  assert.equal(denied.status, 403);
+});
+
+test('trainers receive three reusable starter templates scoped to their gym', async (t) => {
+  const app = await fixture(t);
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const first = await app.request('/api/workout-templates', { token: trainer });
+  const second = await app.request('/api/workout-templates', { token: trainer });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.templates.length, 3);
+  assert.deepEqual(second.data.templates.map((template) => template.id),
+    first.data.templates.map((template) => template.id));
+  assert.ok(first.data.templates.every((template) =>
+    template.gym_id === 'demo-gym' && template.exercises.length >= 9));
+});
+
+test('manual reception check-in follows the same validation, quota, and tenant rules', async (t) => {
+  const app = await fixture(t);
+  const receptionist = await app.login('reception', 'Reception123!');
+  const approved = await app.request('/api/reception/manual-check-in', {
+    method: 'POST', token: receptionist, body: { member_id: 'demo-member' }
+  });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.data.remaining_sessions, 11);
+
+  const duplicate = await app.request('/api/reception/manual-check-in', {
+    method: 'POST', token: receptionist, body: { member_id: 'demo-member' }
+  });
+  assert.equal(duplicate.status, 409);
+
+  const member = await app.login('member', 'Member123!');
+  const forbidden = await app.request('/api/reception/manual-check-in', {
+    method: 'POST', token: member, body: { member_id: 'demo-member' }
+  });
+  assert.equal(forbidden.status, 403);
+});
+
+test('reception QR is stable and only reception roles can view it', async (t) => {
+  const app = await fixture(t);
+  const receptionist = await app.login('reception', 'Reception123!');
+  const first = await app.request('/api/reception/qr', { token: receptionist });
+  const second = await app.request('/api/reception/qr', { token: receptionist });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.check_in_url, second.data.check_in_url);
+  assert.match(first.data.qr_code, /^data:image\/png;base64,/);
+
+  const member = await app.login('member', 'Member123!');
+  const forbidden = await app.request('/api/reception/qr', { token: member });
+  assert.equal(forbidden.status, 403);
+});
+
+test('check-in rejects an expired subscription without deducting a session', async (t) => {
+  const app = await fixture(t);
+  const memberToken = await app.login('member', 'Member123!');
+  const qrToken = app.db.prepare('SELECT qr_token FROM gyms WHERE id = ?').get('demo-gym').qr_token;
+  const yesterday = new Date(Date.now() - 24 * 60 * 60_000).toISOString().slice(0, 10);
+  app.db.prepare('UPDATE subscriptions SET end_date = ? WHERE id = ?').run(yesterday, 'demo-subscription');
+
+  const result = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: qrToken }
+  });
+  assert.equal(result.status, 409);
+  assert.equal(result.data.approved, false);
+  assert.match(result.data.reason, /منتهي/);
+  assert.equal(app.db.prepare('SELECT remaining_sessions FROM subscriptions WHERE id = ?')
+    .get('demo-subscription').remaining_sessions, 12);
+});
+
+test('tenant isolation, role checks, and member quota are enforced', async (t) => {
+  const app = await fixture(t);
+  const adminToken = await app.login('admin', 'Admin123!');
+  const createdGym = await app.request('/api/admin/gyms', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      name: 'نادي الاختبار',
+      owner_name: 'صاحب الاختبار',
+      owner_username: 'owner-two',
+      owner_password: 'OwnerTwo123!',
+      max_members: 1,
+      billing_cycle: 'monthly',
+      subscription_price: 500
+    }
+  });
+  assert.equal(createdGym.status, 201);
+  const otherOwner = await app.login('owner-two', 'OwnerTwo123!');
+  const createdPlan = await app.request('/api/plans', {
+    method: 'POST', token: otherOwner,
+    body: { name: 'باقة تجريبية', duration_days: 30, total_sessions: 8, price: 250 }
+  });
+  assert.equal(createdPlan.status, 201);
+  const createdMember = await app.request('/api/members', {
+    method: 'POST', token: otherOwner,
+    body: {
+      name: 'متدرب النادي الثاني', username: 'member-two', password: 'MemberTwo123!',
+      plan_id: createdPlan.data.plan.id
+    }
+  });
+  assert.equal(createdMember.status, 201);
+  assert.equal(createdMember.data.member.gym_id, createdGym.data.gym.id);
+
+  const firstOwner = await app.login('owner', 'Owner123!');
+  const isolatedMembers = await app.request('/api/members', { token: firstOwner });
+  assert.equal(isolatedMembers.data.members.length, 1);
+  assert.equal(isolatedMembers.data.members[0].name, 'محمد المتدرب');
+  const crossTenantRead = await app.request(`/api/members/${createdMember.data.member.id}/workouts`, {
+    token: await app.login('member', 'Member123!')
+  });
+  assert.equal(crossTenantRead.status, 404);
+
+  const receptionist = await app.login('reception', 'Reception123!');
+  const forbiddenReport = await app.request('/api/reports/financial', { token: receptionist });
+  assert.equal(forbiddenReport.status, 403);
+  const forbiddenAdmin = await app.request('/api/admin/gyms', { token: firstOwner });
+  assert.equal(forbiddenAdmin.status, 403);
+
+  const overQuota = await app.request('/api/members', {
+    method: 'POST', token: otherOwner,
+    body: {
+      name: 'متدرب إضافي', username: 'member-over-quota', password: 'MemberOver123!',
+      plan_id: createdPlan.data.plan.id
+    }
+  });
+  assert.equal(overQuota.status, 409);
+  assert.match(overQuota.data.error, /الحد الأقصى/);
+});
+
+test('suspending a gym blocks its tenant users from protected APIs', async (t) => {
+  const app = await fixture(t);
+  const adminToken = await app.login('admin', 'Admin123!');
+  const ownerToken = await app.login('owner', 'Owner123!');
+  const suspension = await app.request('/api/admin/gyms/demo-gym', {
+    method: 'PATCH', token: adminToken, body: { status: 'suspended' }
+  });
+  assert.equal(suspension.status, 200);
+  const dashboard = await app.request('/api/dashboard', { token: ownerToken });
+  assert.equal(dashboard.status, 403);
+});
+
+test('trainers manage member plans, members file complaints, and owners see financial reports', async (t) => {
+  const app = await fixture(t);
+  const trainerToken = await app.login('trainer', 'Trainer123!');
+  const memberToken = await app.login('member', 'Member123!');
+  const ownerToken = await app.login('owner', 'Owner123!');
+
+  const workout = await app.request('/api/members/demo-member/workouts', {
+    method: 'POST', token: trainerToken,
+    body: {
+      title: 'خطة القوة',
+      notes: 'ثلاثة أيام أسبوعيًا',
+      exercises: [{ exercise_id: 'demo-exercise', sets: 3, reps: '١٠' }]
+    }
+  });
+  assert.equal(workout.status, 201);
+  const memberWorkout = await app.request('/api/members/demo-member/workouts', { token: memberToken });
+  assert.equal(memberWorkout.data.workouts[0].exercises[0].name, 'Goblet Squat');
+
+  const nutrition = await app.request('/api/members/demo-member/nutrition', {
+    method: 'POST', token: trainerToken,
+    body: { title: 'خطة غذائية', content: 'وجبات متوازنة يوميًا' }
+  });
+  assert.equal(nutrition.status, 201);
+  const memberNutrition = await app.request('/api/members/demo-member/nutrition', { token: memberToken });
+  assert.equal(memberNutrition.data.nutrition_plans[0].title, 'خطة غذائية');
+
+  const complaint = await app.request('/api/complaints', {
+    method: 'POST', token: memberToken, body: { message: 'أحتاج إلى مساعدة' }
+  });
+  assert.equal(complaint.status, 201);
+  const resolution = await app.request(`/api/complaints/${complaint.data.complaint.id}`, {
+    method: 'PATCH', token: ownerToken,
+    body: { status: 'resolved', response: 'تمت المعالجة' }
+  });
+  assert.equal(resolution.data.complaint.status, 'resolved');
+
+  const report = await app.request('/api/reports/financial', { token: ownerToken });
+  assert.equal(report.status, 200);
+  assert.equal(report.data.revenue, 600);
+});
+
+test('weekly package limits, food macros, workout templates, and member set logs are tenant scoped', async (t) => {
+  const app = await fixture(t);
+  const ownerToken = await app.login('owner', 'Owner123!');
+  const trainerToken = await app.login('trainer', 'Trainer123!');
+  const memberToken = await app.login('member', 'Member123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+
+  const weeklyPlan = await app.request('/api/plans', {
+    method: 'POST', token: ownerToken,
+    body: { name: 'ثلاثة أيام أسبوعيًا', duration_days: 30, sessions_per_week: 2, price: 350 }
+  });
+  assert.equal(weeklyPlan.status, 201);
+  const renewal = await app.request('/api/members/demo-member/subscriptions', {
+    method: 'POST', token: receptionist,
+    body: { plan_id: weeklyPlan.data.plan.id }
+  });
+  assert.equal(renewal.status, 201);
+  const gymQr = app.db.prepare('SELECT qr_token FROM gyms WHERE id = ?').get('demo-gym').qr_token;
+  const firstScan = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gymQr }
+  });
+  assert.equal(firstScan.status, 200);
+  const oneWeekAgo = new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString();
+  app.db.prepare('UPDATE checkins SET checked_in_at = ?').run(oneWeekAgo);
+  const secondScan = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gymQr }
+  });
+  assert.equal(secondScan.status, 200);
+  const weekWindow = new Date(Date.now() - 60 * 60_000).toISOString();
+  app.db.prepare('UPDATE checkins SET checked_in_at = ?').run(weekWindow);
+  const weeklyLimit = await app.request('/api/check-in', {
+    method: 'POST', token: memberToken, body: { qr_token: gymQr }
+  });
+  assert.equal(weeklyLimit.status, 409);
+  assert.match(weeklyLimit.data.reason, /أيام الحضور/);
+
+  const food = await app.request('/api/foods', {
+    method: 'POST', token: trainerToken,
+    body: { name: 'شوفان', serving_label: '50g', calories: 190, protein: 6, carbs: 33, fats: 3.5 }
+  });
+  assert.equal(food.status, 201);
+  const diet = await app.request('/api/members/demo-member/nutrition', {
+    method: 'POST', token: trainerToken,
+    body: {
+      title: 'خطة الوجبات',
+      meals: [{
+        meal_type: 'breakfast', title: 'الإفطار',
+        items: [{ food_id: food.data.food.id, quantity: 2, alternative_food_id: 'demo-food-rice' }]
+      }]
+    }
+  });
+  assert.equal(diet.status, 201);
+  assert.equal(diet.data.nutrition_plan.daily_totals.calories, 380);
+  const memberDiet = await app.request('/api/members/demo-member/nutrition', { token: memberToken });
+  assert.equal(memberDiet.data.nutrition_plans[0].meals[0].items[0].alternative_food_name, 'أرز مطبوخ');
+
+  const template = await app.request('/api/workout-templates', {
+    method: 'POST', token: trainerToken,
+    body: {
+      title: 'قوة أساسية',
+      exercises: [{
+        exercise_id: 'demo-exercise', day_label: 'اليوم الأول', sets: 2,
+        reps: '٨', rest_seconds: 45, target_weight: 20
+      }]
+    }
+  });
+  assert.equal(template.status, 201);
+  const applied = await app.request(`/api/workout-templates/${template.data.template.id}/apply`, {
+    method: 'POST', token: trainerToken, body: { member_id: 'demo-member' }
+  });
+  assert.equal(applied.status, 201);
+  const memberWorkout = await app.request('/api/members/demo-member/workouts', { token: memberToken });
+  const workoutExercise = memberWorkout.data.workouts[0].exercises[0];
+  assert.equal(workoutExercise.rest_seconds, 45);
+
+  const loggedSet = await app.request(`/api/workouts/${applied.data.workout.id}/exercises/${workoutExercise.id}/log`, {
+    method: 'POST', token: memberToken, body: { set_number: 1, reps_completed: 8, weight: 20 }
+  });
+  assert.equal(loggedSet.status, 201);
+  const updatedWorkout = await app.request('/api/members/demo-member/workouts', { token: memberToken });
+  assert.equal(updatedWorkout.data.workouts[0].exercises[0].logs.length, 1);
+});
+
+test('gym catalogs are bilingual, gym scoped, and use only the vetted male visual', async (t) => {
+  const app = await fixture(t);
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const exercises = await app.request('/api/exercises', { token: trainer });
+  const muscleGroups = new Set(exercises.data.exercises.map((exercise) => exercise.muscle_group_en));
+  for (const group of ['Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Legs', 'Core']) {
+    assert.ok(muscleGroups.has(group), `expected seeded ${group} exercises`);
+  }
+  assert.ok(exercises.data.exercises.every((exercise) =>
+    exercise.name_en && exercise.instructions_en && exercise.image_url === '/assets/male-athlete.svg'));
+
+  const foods = await app.request('/api/foods/catalog', { token: trainer });
+  assert.equal(foods.data.external_status, 'local_only');
+  assert.ok(foods.data.local.length >= 20);
+  assert.ok(foods.data.local.every((food) => food.name_ar && food.name_en && food.serving_weight_g > 0));
+
+  const newGym = await app.request('/api/admin/gyms', {
+    method: 'POST', token: await app.login('admin', 'Admin123!'),
+    body: {
+      name: 'نادي الكتالوج', owner_name: 'مالك', owner_username: 'catalog-owner',
+      owner_password: 'CatalogOwner123!', max_members: 10, billing_cycle: 'monthly'
+    }
+  });
+  assert.equal(newGym.status, 201);
+  const secondOwner = await app.login('catalog-owner', 'CatalogOwner123!');
+  const secondCatalog = await app.request('/api/foods', { token: secondOwner });
+  assert.ok(secondCatalog.data.foods.length >= 20);
+  assert.ok(secondCatalog.data.foods.every((food) => food.gym_id === newGym.data.gym.id));
+});
+
+test('USDA and wger catalogs import normalized data without accepting remote exercise images', async (t) => {
+  const mockFetch = async (input) => {
+    const url = new URL(input);
+    if (url.hostname === 'api.nal.usda.gov' && url.pathname.endsWith('/foods/search')) {
+      return new Response(JSON.stringify({
+        foods: [{
+          fdcId: 555, description: 'Chicken breast, grilled',
+          foodNutrients: [
+            { nutrientId: 1008, value: 165 }, { nutrientId: 1003, value: 31 },
+            { nutrientId: 1005, value: 0 }, { nutrientId: 1004, value: 3.6 }
+          ]
+        }]
+      }), { status: 200 });
+    }
+    if (url.hostname === 'api.nal.usda.gov' && url.pathname.endsWith('/food/555')) {
+      return new Response(JSON.stringify({
+        fdcId: 555, description: 'Chicken breast, grilled',
+        foodNutrients: [
+          { nutrientId: 1008, amount: 165 }, { nutrientId: 1003, amount: 31 },
+          { nutrientId: 1005, amount: 0 }, { nutrientId: 1004, amount: 3.6 }
+        ]
+      }), { status: 200 });
+    }
+    if (url.hostname === 'wger.de' && url.pathname.endsWith('/exerciseinfo/')) {
+      return new Response(JSON.stringify({
+        results: [{
+          id: 77, translations: [{ language: 2, name: 'Male-only safe exercise', description: 'Perform a controlled rep.' }],
+          muscles: [{ name_en: 'Chest' }], equipment: [{ name: 'Dumbbell' }],
+          license: { short_name: 'CC-BY-SA 4', url: 'https://creativecommons.org/licenses/by-sa/4.0/' },
+          license_author: 'wger contributor',
+          images: [{ image: 'https://unverified.example/female-photo.jpg' }]
+        }]
+      }), { status: 200 });
+    }
+    if (url.hostname === 'wger.de' && url.pathname.endsWith('/exerciseinfo/77/')) {
+      return new Response(JSON.stringify({
+        id: 77, translations: [{ language: 2, name: 'Male-only safe exercise', description: 'Perform a controlled rep.' }],
+        muscles: [{ name_en: 'Chest' }], equipment: [{ name: 'Dumbbell' }],
+        license: { short_name: 'CC-BY-SA 4', url: 'https://creativecommons.org/licenses/by-sa/4.0/' },
+        license_author: 'wger contributor',
+        images: [{ image: 'https://unverified.example/female-photo.jpg' }]
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected external URL: ${url}`);
+  };
+  const app = await fixture(t, { usdaApiKey: 'test-key', fetchImpl: mockFetch });
+  const trainer = await app.login('trainer', 'Trainer123!');
+
+  const usdaSearch = await app.request('/api/foods/catalog?q=chicken', { token: trainer });
+  assert.equal(usdaSearch.data.external_status, 'available');
+  assert.equal(usdaSearch.data.external[0].calories, 165);
+  const importedFood = await app.request('/api/foods/import', {
+    method: 'POST', token: trainer, body: { source_id: '555' }
+  });
+  assert.equal(importedFood.status, 201);
+  assert.equal(importedFood.data.food.source, 'usda');
+  assert.equal(importedFood.data.food.protein, 31);
+
+  const exerciseSearch = await app.request('/api/exercise-catalog?q=controlled', { token: trainer });
+  assert.equal(exerciseSearch.data.external_status, 'available');
+  assert.equal(exerciseSearch.data.external.length, 1);
+  const importedExercise = await app.request('/api/exercises/import', {
+    method: 'POST', token: trainer, body: { source_id: '77' }
+  });
+  assert.equal(importedExercise.status, 201);
+  assert.equal(importedExercise.data.exercise.image_url, '/assets/male-athlete.svg');
+  const stored = app.db.prepare(`SELECT image_url, source, source_license, source_license_url, source_author
+    FROM exercises WHERE gym_id = ? AND id = ?`)
+    .get('demo-gym', importedExercise.data.exercise.id);
+  assert.equal(stored.image_url, '/assets/male-athlete.svg');
+  assert.equal(stored.source, 'wger');
+  assert.equal(stored.source_license, 'CC-BY-SA 4');
+  assert.equal(stored.source_license_url, 'https://creativecommons.org/licenses/by-sa/4.0/');
+  assert.equal(stored.source_author, 'wger contributor');
+});
+
+test('nutrition plans calculate gram-based alternatives and daily target progress inputs', async (t) => {
+  const app = await fixture(t);
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const member = await app.login('member', 'Member123!');
+  const created = await app.request('/api/members/demo-member/nutrition', {
+    method: 'POST', token: trainer,
+    body: {
+      title: 'Meal targets', target_calories: 1800, target_protein: 120,
+      target_carbs: 200, target_fats: 60,
+      meals: [{
+        meal_type: 'breakfast', title: 'Breakfast',
+        items: [{
+          food_id: 'demo-food-chicken', alternative_food_id: 'demo-food-rice',
+          quantity: 1, quantity_g: 150
+        }]
+      }]
+    }
+  });
+  assert.equal(created.status, 201);
+  const view = await app.request('/api/members/demo-member/nutrition', { token: member });
+  const plan = view.data.nutrition_plans[0];
+  assert.equal(plan.daily_totals.calories, 247.5);
+  assert.equal(plan.daily_totals.protein, 46.5);
+  assert.equal(plan.daily_targets.calories, 1800);
+  assert.equal(plan.meals[0].items[0].alternative_totals.calories, 195);
+});
+
+test('external catalog outages preserve usable local food and exercise catalogs', async (t) => {
+  const app = await fixture(t, {
+    usdaApiKey: 'configured-test-key',
+    fetchImpl: async () => { throw new Error('simulated network outage'); }
+  });
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const foods = await app.request('/api/foods/catalog?q=banana', { token: trainer });
+  assert.equal(foods.data.external_status, 'unavailable');
+  assert.ok(foods.data.local.some((food) => food.name_en === 'Banana'));
+
+  const exercises = await app.request('/api/exercise-catalog?q=press', { token: trainer });
+  assert.equal(exercises.data.external_status, 'unavailable');
+  assert.ok(exercises.data.local.some((exercise) => exercise.name_en.includes('Press')));
+
+  const member = await app.login('member', 'Member123!');
+  assert.equal((await app.request('/api/exercises', { token: member })).status, 200);
+});

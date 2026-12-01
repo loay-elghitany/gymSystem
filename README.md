@@ -1,0 +1,73 @@
+# نظام إدارة الجيمات — Multi-Tenant Gym SaaS
+
+Arabic/English gym-management SaaS MVP built with Node.js, SQLite, and a responsive browser client. The UI switches language instantly, applies RTL/LTR direction, and supports persisted light/dark themes. Gym workflows derive tenant scope from the authenticated account.
+
+## Architecture and tenant isolation
+
+SQLite is the persistence layer. The global platform registry is `gyms`; gym-owned data is keyed by a required `gym_id`. API handlers derive the tenant from the authenticated user and include it in tenant-owned reads, writes, joins, and relationship checks. Client-supplied gym IDs are not used to authorize or scope gym data. Composite foreign keys prevent records from referencing users, plans, members, or exercises in another gym. Super-admin operations are the only cross-tenant workflows.
+
+- `gyms`: platform status, subscription dates/cycle/price, member quota, and the static reception QR token.
+- `users`, `members`: platform and gym users, role identities, trainer assignments.
+- `plans`, `subscriptions`, `payments`: unlimited, fixed-session, and weekly attendance packages; memberships and revenue records.
+- `checkins`, `checkin_attempts`: successful attendance and the reception's approval/rejection feed.
+- `exercises`, `exercise_alternatives`, `workout_templates`, `workout_plans`, `workout_exercises`, `workout_logs`: bilingual exercise library, reusable templates, personalized workouts, and completed-set history.
+- `foods`, `nutrition_plans`, `nutrition_meals`, `nutrition_items`: bilingual food catalog, per-100-gram macro data, serving weights, meal plans, alternatives, and daily targets.
+- `complaints`: member feedback and owner/reception follow-up.
+
+Authentication uses bearer tokens. Every protected route applies role checks; gym APIs scope data to the authenticated user's `gym_id`. The super admin can manage gyms and their subscription/quota settings but cannot use gym-scoped routes as a cross-tenant data browser.
+
+## API overview
+
+- Authentication: `POST /api/auth/login`, `GET /api/auth/me`
+- Platform admin: `GET/POST /api/admin/gyms`, `PATCH /api/admin/gyms/:id`
+- Dashboard and memberships: `GET /api/dashboard`, `GET/POST /api/plans`, `PATCH /api/plans/:id`, `GET/POST /api/members`, `PATCH /api/members/:id`, `POST /api/members/:id/subscriptions`, `GET /api/renewals`
+- Staff: `GET/POST /api/users`, `PATCH /api/users/:id`
+- Reception and attendance: `GET /api/reception/qr`, `POST /api/check-in`, `POST /api/reception/manual-check-in`, `GET /api/checkins/recent`, member-only `GET /api/checkins/mine`, `GET /api/occupancy`
+- Training: `GET /api/exercise-catalog?q=...`, `POST /api/exercises/import`, `GET/POST/PATCH /api/exercises`, `GET/POST /api/workout-templates`, `POST /api/workout-templates/:id/apply`, `GET/POST /api/members/:id/workouts`, `PATCH /api/workouts/:id`, `POST /api/workouts/:id/exercises/:exerciseId/log`
+- Nutrition: `GET /api/foods/catalog?q=...`, `POST /api/foods/import`, `GET/POST /api/foods`, `GET/POST /api/members/:id/nutrition`, `PATCH /api/nutrition/:id`
+- Complaints and reporting: `GET/POST /api/complaints`, `PATCH /api/complaints/:id`, `GET /api/reports/financial?from=YYYY-MM-DD&to=YYYY-MM-DD`
+
+Role capabilities are enforced server-side. Super admins manage gym status, billing cycle, subscription fee/dates, and member quota. Owners manage packages, staff, members, complaints, and date-filtered financial/operational reports with peak-hour charts and complaint summaries. Reception can onboard/renew members, filter the member list, view the static QR and recent scan feed, and use manual check-in without bypassing attendance validation. Trainers use a tabbed member workspace, an exercise-picker plan builder, reusable day-based templates, and separate exercise/food library tabs. Three gym-scoped starter workout templates are seeded idempotently for each trainer. Members get a compact occupancy/subscription/QR hero, workout/nutrition/support tabs, a camera dialog, persistent set-rest timer, and their own tenant-scoped attendance history.
+
+## QR check-in and occupancy rules
+
+Each gym has a persistent QR URL containing a high-entropy token. A logged-in member submits its token; the API verifies tenant match, active gym/member, an active and in-date membership, and available total-session or weekly allowance. Successful check-in runs in a database transaction, decrements session-based packages exactly once, records attendance, and creates a reception-feed approval containing membership details. Rejections are also recorded for reception visibility. A successful repeat scan within 30 minutes is rejected. Occupancy is the count of successful check-ins in the previous 90 minutes, scoped to the current gym; no scheduled cleanup task is required. Reception's manual check-in calls the same validation path and does not override limits.
+
+## Exercise and nutrition catalogs
+
+Each gym receives a tenant-owned bilingual starter catalog on database initialization or gym creation: structured exercises span chest, back, shoulders, biceps, triceps, legs, and core, and foods cover common regional/international staples. Exercise instructions and starter macros are curated locally; food values are stored per 100 g with serving-weight metadata and are starter references, not medical advice. Trainers can search/import USDA FoodData Central foods with `USDA_API_KEY` set; imported nutrient values are stored per 100 g, while the local seeded catalog remains available when the key is absent or USDA is offline. Without a key, external food lookup is disabled by design.
+
+Trainers can search/import exercise text data from the public wger API; only results with explicit license metadata can be imported, and the source, license, author, and license link are retained and displayed for attribution. Imported descriptions, muscles, and equipment are stored within the current gym. Third-party exercise photos/GIFs are never imported or displayed. Every exercise uses the locally-authored `/assets/male-athlete.svg` illustration; exercise API writes force this vetted male-athlete visual, and the startup migration replaces existing external/custom image URLs. This deliberately avoids unverified media and ensures external dataset images cannot violate the male-only media rule. If USDA or wger is unavailable, the seeded local catalog remains usable.
+
+Meal portions can be entered in grams or servings and the client previews calories/protein/carbs/fats per meal and per day. The server independently recalculates totals from the tenant-owned food catalog when saving and returning plans. Optional daily calorie and macro targets render progress indicators and alternative-food macro comparisons.
+
+## Localization and UI
+
+`public/locales.js` contains the Arabic/English UI message catalogs; the language toggle updates `lang` and `dir` (`ar`/`rtl`, `en`/`ltr`) and re-renders role views. Theme preference is stored in the browser. Seeded exercise and food labels include Arabic and English names; user-entered names remain as authored.
+
+Member camera scanning uses the bundled `html5-qrcode` package with the rear-facing camera preference. Camera access requires browser permission and HTTPS outside localhost. The interface provides a manual QR URL/token fallback when the library/camera is unavailable or permission is denied.
+
+## Run locally
+
+Requires Node.js 22.5+ (uses built-in `node:sqlite`).
+
+```powershell
+npm install
+npm start
+```
+
+Open `http://localhost:3000`. The first run seeds local demo accounts:
+
+| Role | Username | Password |
+|---|---|---|
+| Super admin | `admin` | `Admin123!` |
+| Gym owner | `owner` | `Owner123!` |
+| Receptionist | `reception` | `Reception123!` |
+| Trainer | `trainer` | `Trainer123!` |
+| Member | `member` | `Member123!` |
+
+These are local demonstration credentials only. Configure `TOKEN_SECRET` and `PORT` before deployment. This is an MVP, not a fully hardened production service; before handling real member data, add production identity/session management, database backup/recovery, monitoring, rate limits, deployment hardening, and a payment-provider integration.
+
+Production mode does not seed demonstration accounts. On an empty production database, set `BOOTSTRAP_ADMIN_USERNAME` and a `BOOTSTRAP_ADMIN_PASSWORD` of at least 12 characters together with `TOKEN_SECRET`; the initial platform administrator is created once. Set `PUBLIC_URL` to the public HTTPS origin so the reception QR points to the correct app URL. Set `USDA_API_KEY` to enable USDA search/import; local food seeds work without it.
+
+Run automated tests with `npm test`. Set `DB_PATH` to select a database file; tests use isolated temporary databases.

@@ -1,0 +1,1636 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+import { seedTenantCatalog } from './catalog.js';
+import { createDatabase, hashPassword, verifyPassword } from './db.js';
+
+const moduleDirectory = dirname(fileURLToPath(import.meta.url));
+const publicDirectory = resolve(moduleDirectory, '..', 'public');
+const roles = {
+  super_admin: 'مدير المنصة',
+  owner: 'صاحب الجيم',
+  receptionist: 'الاستقبال',
+  trainer: 'المدرب',
+  member: 'المتدرب'
+};
+const qrCooldownMinutes = 30;
+const occupancyMinutes = 90;
+const exerciseVisualPath = '/assets/male-athlete.svg';
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const fail = (status, message) => {
+  throw new HttpError(status, message);
+};
+
+function id() {
+  return randomBytes(16).toString('hex');
+}
+
+function validDate(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) &&
+    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+}
+
+function addDays(date, days) {
+  const result = new Date(`${date}T00:00:00Z`);
+  result.setUTCDate(result.getUTCDate() + days);
+  return result.toISOString().slice(0, 10);
+}
+
+function requiredText(value, label, maxLength = 200) {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > maxLength) {
+    fail(400, `يرجى إدخال ${label} بشكل صحيح`);
+  }
+  return value.trim();
+}
+
+function positiveNumber(value, label, allowZero = false) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || (allowZero ? number < 0 : number <= 0)) {
+    fail(400, `قيمة ${label} غير صحيحة`);
+  }
+  return number;
+}
+
+function positiveInteger(value, label) {
+  const number = positiveNumber(value, label);
+  if (!Number.isInteger(number)) fail(400, `يجب أن تكون قيمة ${label} عددًا صحيحًا`);
+  return number;
+}
+
+function nutritionValue(food, nutrientId) {
+  const nutrient = food.foodNutrients?.find((item) =>
+    Number(item.nutrientId ?? item.nutrient?.id) === nutrientId);
+  const value = Number(nutrient?.value ?? nutrient?.amount ?? 0);
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function mapUsdaFood(food) {
+  const name = typeof food.description === 'string' ? food.description.trim() : '';
+  const calories = nutritionValue(food, 1008);
+  const protein = nutritionValue(food, 1003);
+  const carbs = nutritionValue(food, 1005);
+  const fats = nutritionValue(food, 1004);
+  return {
+    source_id: String(food.fdcId),
+    name_en: name,
+    name_ar: name,
+    serving_label: '100 g',
+    serving_weight_g: 100,
+    calories,
+    protein,
+    carbs,
+    fats,
+    source: 'usda'
+  };
+}
+
+function mapWgerExercise(exercise) {
+  const base = exercise.exercise_base || exercise;
+  const translations = Array.isArray(exercise.translations) ? exercise.translations :
+    Array.isArray(base.translations) ? base.translations : [];
+  const translation = translations.find((item) =>
+    Number(typeof item.language === 'object' ? item.language.id : item.language) === 2) ||
+    translations.find((item) => item.name || item.description) || {};
+  const name = String(translation.name || base.name || exercise.name || '').trim();
+  const description = String(translation.description || base.description || exercise.description || '').trim();
+  if (!name || !description) return null;
+  const muscles = Array.isArray(exercise.muscles) ? exercise.muscles :
+    Array.isArray(base.muscles) ? base.muscles : [];
+  const equipment = Array.isArray(exercise.equipment) ? exercise.equipment :
+    Array.isArray(base.equipment) ? base.equipment : [];
+  const category = exercise.category?.name || base.category?.name || '';
+  let sourceLicenseUrl = '';
+  try {
+    const licenseUrl = new URL(exercise.license?.url || '');
+    if (licenseUrl.protocol === 'https:') sourceLicenseUrl = licenseUrl.href;
+  } catch {
+    sourceLicenseUrl = '';
+  }
+  return {
+    source_id: String(exercise.id),
+    name_en: name,
+    name_ar: name,
+    instructions_en: description.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(),
+    muscle_group_en: muscles.map((item) => item.name_en || item.name).filter(Boolean).join(', ') || category,
+    equipment_en: equipment.map((item) => item.name).filter(Boolean).join(', '),
+    level: 'beginner',
+    source: 'wger',
+    source_license: exercise.license?.short_name || '',
+    source_license_url: sourceLicenseUrl,
+    source_author: exercise.license_author || '',
+    image_url: exerciseVisualPath
+  };
+}
+
+function runTransaction(db, callback) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = callback();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function createToken(user, secret) {
+  const payload = Buffer.from(JSON.stringify({
+    sub: user.id,
+    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 12
+  })).toString('base64url');
+  const signature = createHmac('sha256', secret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function authenticateToken(token, secret) {
+  if (typeof token !== 'string') return null;
+  const [payload, signature] = token.split('.');
+  if (!payload || !signature) return null;
+  const expected = createHmac('sha256', secret).update(payload).digest();
+  let actual;
+  try {
+    actual = Buffer.from(signature, 'base64url');
+  } catch {
+    return null;
+  }
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return data.exp > Math.floor(Date.now() / 1000) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function userView(user) {
+  return {
+    id: user.id,
+    gym_id: user.gym_id,
+    username: user.username,
+    name: user.name,
+    role: user.role,
+    status: user.status,
+    role_name: roles[user.role]
+  };
+}
+
+function requireRole(user, allowed) {
+  if (!allowed.includes(user.role)) fail(403, 'ليست لديك صلاحية لتنفيذ هذا الإجراء');
+}
+
+function memberForUser(db, user) {
+  const member = db.prepare('SELECT * FROM members WHERE gym_id = ? AND user_id = ?')
+    .get(user.gym_id, user.id);
+  if (!member) fail(404, 'بيانات المتدرب غير موجودة');
+  return member;
+}
+
+function scopedMember(db, user, memberId, allowed = ['owner', 'receptionist']) {
+  requireRole(user, [...allowed, 'owner']);
+  const member = db.prepare(`
+    SELECT m.*, u.name, u.username, u.id AS account_id, u.gym_id
+    FROM members m JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+    WHERE m.gym_id = ? AND m.id = ?
+  `).get(user.gym_id, memberId);
+  if (!member) fail(404, 'المتدرب غير موجود');
+  if (user.role === 'trainer' && member.assigned_trainer_id !== user.id) {
+    fail(404, 'المتدرب غير موجود');
+  }
+  if (user.role === 'member' && member.user_id !== user.id) {
+    fail(404, 'المتدرب غير موجود');
+  }
+  return member;
+}
+
+function requireStaffMember(db, user, memberId) {
+  const member = scopedMember(db, user, memberId, ['owner', 'receptionist', 'trainer', 'member']);
+  if (user.role === 'trainer' && member.assigned_trainer_id !== user.id) {
+    fail(404, 'المتدرب غير موجود');
+  }
+  if (user.role === 'member' && member.user_id !== user.id) {
+    fail(404, 'المتدرب غير موجود');
+  }
+  return member;
+}
+
+function latestSubscription(db, gymId, memberId) {
+  return db.prepare(`
+    SELECT s.*, p.name AS plan_name
+    FROM subscriptions s JOIN plans p ON p.gym_id = s.gym_id AND p.id = s.plan_id
+    WHERE s.gym_id = ? AND s.member_id = ?
+    ORDER BY s.end_date DESC, s.created_at DESC LIMIT 1
+  `).get(gymId, memberId);
+}
+
+function subscriptionView(subscription) {
+  if (!subscription) return null;
+  return {
+    ...subscription,
+    active: subscription.status === 'active' &&
+      subscription.start_date <= new Date().toISOString().slice(0, 10) &&
+      subscription.end_date >= new Date().toISOString().slice(0, 10)
+  };
+}
+
+function validateCredentials(body) {
+  const username = requiredText(body.username, 'اسم المستخدم', 64);
+  const password = requiredText(body.password, 'كلمة المرور', 200);
+  return { username, password };
+}
+
+function checkGymActive(db, gymId) {
+  const gym = db.prepare('SELECT id, status FROM gyms WHERE id = ?').get(gymId);
+  if (!gym || gym.status !== 'active') fail(403, 'الجيم غير نشط حاليًا');
+  return gym;
+}
+
+function ensureMemberQuota(db, gymId) {
+  const gym = db.prepare('SELECT max_members FROM gyms WHERE id = ?').get(gymId);
+  const count = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ?').get(gymId).count;
+  if (count >= gym.max_members) fail(409, 'تم الوصول إلى الحد الأقصى للمتدربين؛ يرجى ترقية الاشتراك');
+}
+
+function recordCheckIn(db, gymId, member, memberName) {
+  const now = new Date();
+  const timestamp = now.toISOString();
+  const day = timestamp.slice(0, 10);
+  return runTransaction(db, () => {
+    const reject = (reason) => {
+      db.prepare(`INSERT INTO checkin_attempts
+        (id, gym_id, member_id, member_name, approved, reason, created_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?)`)
+        .run(id(), gymId, member.id, memberName, reason, timestamp);
+      return { approved: false, reason, member_name: memberName };
+    };
+    if (member.gym_status !== 'active') return reject('الجيم متوقف حاليًا');
+    if (member.user_status && member.user_status !== 'active') return reject('حساب المتدرب غير نشط');
+    const subscription = latestSubscription(db, gymId, member.id);
+    if (!subscription || subscription.status !== 'active' ||
+        subscription.start_date > day || subscription.end_date < day) {
+      return reject('الاشتراك منتهي أو غير نشط');
+    }
+    if (subscription.remaining_sessions !== null && subscription.remaining_sessions <= 0) {
+      return reject('لا توجد حصص متبقية في الباقة');
+    }
+    if (subscription.sessions_per_week !== null) {
+      const weekCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60_000).toISOString();
+      const weeklyCheckins = db.prepare(`SELECT COUNT(*) AS count FROM checkins
+        WHERE gym_id = ? AND member_id = ? AND subscription_id = ? AND checked_in_at >= ?`)
+        .get(gymId, member.id, subscription.id, weekCutoff).count;
+      if (weeklyCheckins >= subscription.sessions_per_week) return reject('تم استنفاد عدد أيام الحضور المسموح بها هذا الأسبوع');
+    }
+    const cutoff = new Date(now.getTime() - qrCooldownMinutes * 60_000).toISOString();
+    const duplicate = db.prepare(`SELECT 1 FROM checkins
+      WHERE gym_id = ? AND member_id = ? AND checked_in_at >= ? LIMIT 1`)
+      .get(gymId, member.id, cutoff);
+    if (duplicate) return reject('تم تسجيل حضورك بالفعل خلال آخر ٣٠ دقيقة');
+    if (subscription.remaining_sessions !== null) {
+      const update = db.prepare(`UPDATE subscriptions SET remaining_sessions = remaining_sessions - 1
+        WHERE gym_id = ? AND id = ? AND remaining_sessions > 0`)
+        .run(gymId, subscription.id);
+      if (update.changes !== 1) return reject('لا توجد حصص متبقية في الباقة');
+    }
+    db.prepare(`INSERT INTO checkins (id, gym_id, member_id, subscription_id, checked_in_at)
+      VALUES (?, ?, ?, ?, ?)`).run(id(), gymId, member.id, subscription.id, timestamp);
+    const updated = db.prepare(`SELECT remaining_sessions, total_sessions, sessions_per_week, end_date
+      FROM subscriptions WHERE gym_id = ? AND id = ?`)
+      .get(gymId, subscription.id);
+    db.prepare(`INSERT INTO checkin_attempts
+      (id, gym_id, member_id, member_name, approved, reason, package_name, remaining_sessions,
+        sessions_per_week, expiry_date, created_at)
+      VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`)
+      .run(id(), gymId, member.id, memberName, 'تم تسجيل الحضور بنجاح',
+        subscription.plan_name, updated.remaining_sessions, updated.sessions_per_week, updated.end_date, timestamp);
+    return {
+      approved: true,
+      member_name: memberName,
+      plan_name: subscription.plan_name,
+      remaining_sessions: updated.remaining_sessions,
+      total_sessions: updated.total_sessions,
+      sessions_per_week: updated.sessions_per_week,
+      expiry_date: updated.end_date,
+      checked_in_at: timestamp
+    };
+  });
+}
+
+function insertWorkoutExercise(db, gymId, planId, exerciseId, entry) {
+  const restSeconds = Number(entry.rest_seconds ?? 60);
+  if (!Number.isInteger(restSeconds) || restSeconds < 0) fail(400, 'مدة الراحة غير صحيحة');
+  const targetWeight = entry.target_weight === undefined || entry.target_weight === '' ||
+    entry.target_weight === null ? null : positiveNumber(entry.target_weight, 'الوزن المستهدف', true);
+  db.prepare(`INSERT INTO workout_exercises
+    (id, gym_id, workout_plan_id, exercise_id, day_label, sets, reps, rest_seconds, target_weight, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id(), gymId, planId, exerciseId,
+      typeof entry.day_label === 'string' && entry.day_label.trim() ? entry.day_label.trim().slice(0, 100) : 'Day 1',
+      positiveInteger(entry.sets, 'عدد الجولات'), requiredText(entry.reps, 'عدد التكرارات', 100),
+      restSeconds, targetWeight, typeof entry.notes === 'string' ? entry.notes.slice(0, 500) : '');
+}
+
+function updateExerciseAlternatives(db, gymId, exerciseId, alternatives) {
+  if (alternatives === undefined) return;
+  if (!Array.isArray(alternatives)) fail(400, 'قائمة التمارين البديلة غير صحيحة');
+  db.prepare('DELETE FROM exercise_alternatives WHERE gym_id = ? AND exercise_id = ?')
+    .run(gymId, exerciseId);
+  for (const alternativeId of new Set(alternatives)) {
+    if (alternativeId === exerciseId) fail(400, 'لا يمكن اختيار التمرين نفسه كبديل');
+    const alternative = db.prepare('SELECT id FROM exercises WHERE gym_id = ? AND id = ?')
+      .get(gymId, alternativeId);
+    if (!alternative) fail(400, 'التمرين البديل غير موجود في هذا الجيم');
+    db.prepare(`INSERT INTO exercise_alternatives (gym_id, exercise_id, alternative_id)
+      VALUES (?, ?, ?)`).run(gymId, exerciseId, alternativeId);
+  }
+}
+
+function nutritionPlanView(db, gymId, plan) {
+  const meals = db.prepare(`SELECT * FROM nutrition_meals
+    WHERE gym_id = ? AND nutrition_plan_id = ? ORDER BY sort_order, id`)
+    .all(gymId, plan.id).map((meal) => {
+      const items = db.prepare(`SELECT ni.id, ni.quantity, ni.quantity_g, ni.notes,
+          f.id AS food_id, f.name AS food_name, f.name_ar AS food_name_ar, f.name_en AS food_name_en,
+          f.serving_label, f.serving_weight_g, f.calories, f.protein, f.carbs, f.fats,
+          af.id AS alternative_food_id, af.name AS alternative_food_name,
+          af.name_ar AS alternative_food_name_ar, af.name_en AS alternative_food_name_en,
+          af.calories AS alternative_calories, af.protein AS alternative_protein,
+          af.carbs AS alternative_carbs, af.fats AS alternative_fats
+        FROM nutrition_items ni JOIN foods f ON f.gym_id = ni.gym_id AND f.id = ni.food_id
+        LEFT JOIN foods af ON af.gym_id = ni.gym_id AND af.id = ni.alternative_food_id
+        WHERE ni.gym_id = ? AND ni.meal_id = ? ORDER BY ni.id`)
+        .all(gymId, meal.id).map((item) => {
+          const multiplier = item.quantity_g === null
+            ? item.quantity * item.serving_weight_g / 100
+            : item.quantity_g / 100;
+          return {
+            ...item,
+            multiplier,
+            calories_total: item.calories * multiplier,
+            protein_total: item.protein * multiplier,
+            carbs_total: item.carbs * multiplier,
+            fats_total: item.fats * multiplier,
+            alternative_totals: item.alternative_food_id ? {
+              calories: item.alternative_calories * multiplier,
+              protein: item.alternative_protein * multiplier,
+              carbs: item.alternative_carbs * multiplier,
+              fats: item.alternative_fats * multiplier
+            } : null
+          };
+        });
+      const totals = items.reduce((sum, item) => ({
+        calories: sum.calories + item.calories_total,
+        protein: sum.protein + item.protein_total,
+        carbs: sum.carbs + item.carbs_total,
+        fats: sum.fats + item.fats_total
+      }), { calories: 0, protein: 0, carbs: 0, fats: 0 });
+      return { ...meal, items, totals };
+    });
+  const dailyTotals = meals.reduce((sum, meal) => ({
+    calories: sum.calories + meal.totals.calories,
+    protein: sum.protein + meal.totals.protein,
+    carbs: sum.carbs + meal.totals.carbs,
+    fats: sum.fats + meal.totals.fats
+  }), { calories: 0, protein: 0, carbs: 0, fats: 0 });
+  return {
+    ...plan,
+    meals,
+    daily_totals: dailyTotals,
+    daily_targets: {
+      calories: plan.target_calories,
+      protein: plan.target_protein,
+      carbs: plan.target_carbs,
+      fats: plan.target_fats
+    }
+  };
+}
+
+function insertNutritionMeals(db, gymId, nutritionPlanId, meals) {
+  if (!Array.isArray(meals)) fail(400, 'قائمة الوجبات غير صحيحة');
+  const allowedMeals = new Set(['breakfast', 'lunch', 'dinner', 'snack']);
+  meals.forEach((meal, index) => {
+    if (!allowedMeals.has(meal.meal_type)) fail(400, 'نوع الوجبة غير صحيح');
+    const mealId = id();
+    db.prepare(`INSERT INTO nutrition_meals (id, gym_id, nutrition_plan_id, meal_type, title, sort_order)
+      VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(mealId, gymId, nutritionPlanId, meal.meal_type,
+        requiredText(meal.title || meal.meal_type, 'اسم الوجبة', 100), index);
+    if (!Array.isArray(meal.items)) fail(400, 'قائمة الأطعمة غير صحيحة');
+    for (const item of meal.items) {
+      const food = db.prepare('SELECT id FROM foods WHERE gym_id = ? AND id = ?')
+        .get(gymId, item.food_id);
+      if (!food) fail(400, 'الطعام غير موجود في مكتبة هذا الجيم');
+      const alternativeId = item.alternative_food_id || null;
+      if (alternativeId && !db.prepare('SELECT id FROM foods WHERE gym_id = ? AND id = ?')
+        .get(gymId, alternativeId)) fail(400, 'الطعام البديل غير موجود في مكتبة هذا الجيم');
+      db.prepare(`INSERT INTO nutrition_items
+        (id, gym_id, meal_id, food_id, alternative_food_id, quantity, quantity_g, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id(), gymId, mealId, food.id, alternativeId,
+          positiveNumber(item.quantity ?? 1, 'الكمية'),
+          item.quantity_g === undefined || item.quantity_g === null || item.quantity_g === ''
+            ? null : positiveNumber(item.quantity_g, 'وزن الحصة بالجرام'),
+          typeof item.notes === 'string' ? item.notes.slice(0, 500) : '');
+    }
+  });
+}
+
+export function createApp(options = {}) {
+  const db = options.db || createDatabase(options.dbPath, {
+    seedDemo: options.seedDemo ?? process.env.NODE_ENV !== 'production'
+  });
+  const secret = options.tokenSecret || process.env.TOKEN_SECRET || 'local-development-secret-change-before-deploy';
+  const publicUrl = process.env.PUBLIC_URL;
+  const usdaApiKey = options.usdaApiKey ?? process.env.USDA_API_KEY;
+  const fetchExternal = options.fetchImpl || globalThis.fetch;
+  let wgerCatalogCache;
+  let wgerCatalogCachePartial = false;
+  let wgerCatalogCacheExpires = 0;
+  let wgerCatalogLoading;
+
+  async function loadWgerCatalog() {
+    if (wgerCatalogCache && wgerCatalogCacheExpires > Date.now()) {
+      return { exercises: wgerCatalogCache, partial: wgerCatalogCachePartial };
+    }
+    if (wgerCatalogLoading) return wgerCatalogLoading;
+    wgerCatalogLoading = (async () => {
+      const requestPage = async (offset) => {
+        const externalUrl = new URL('https://wger.de/api/v2/exerciseinfo/');
+        externalUrl.searchParams.set('limit', '100');
+        externalUrl.searchParams.set('language', '2');
+        externalUrl.searchParams.set('offset', String(offset));
+        const upstream = await fetchExternal(externalUrl, { signal: AbortSignal.timeout(15000) });
+        if (!upstream.ok) throw new Error(`wger responded ${upstream.status}`);
+        return upstream.json();
+      };
+      const firstPage = await requestPage(0);
+      const count = Number(firstPage.count) || (firstPage.results || []).length;
+      const pageCount = Math.min(10, Math.ceil(count / 100));
+      const pages = [firstPage];
+      const offsets = Array.from({ length: Math.max(0, pageCount - 1) }, (_, index) => (index + 1) * 100);
+      const pageResults = await Promise.allSettled(offsets.map(requestPage));
+      let partial = count > pageCount * 100;
+      for (const result of pageResults) {
+        if (result.status === 'fulfilled') pages.push(result.value);
+        else partial = true;
+      }
+      wgerCatalogCache = pages.flatMap((page) => page.results || [])
+        .map(mapWgerExercise).filter(Boolean);
+      wgerCatalogCachePartial = partial;
+      wgerCatalogCacheExpires = Date.now() + 15 * 60_000;
+      return { exercises: wgerCatalogCache, partial };
+    })();
+    try {
+      return await wgerCatalogLoading;
+    } finally {
+      wgerCatalogLoading = undefined;
+    }
+  }
+
+  function ensureStarterTemplates(gymId, trainerId) {
+    const starters = [
+      {
+        title: 'Push / Pull / Legs',
+        notes: 'Three-day split for balanced weekly training.',
+        days: [
+          ['Day 1 — Push', ['chest-press', 'shoulder-press', 'triceps-pushdown']],
+          ['Day 2 — Pull', ['back-row', 'back-cable-row', 'biceps-curl']],
+          ['Day 3 — Legs', ['legs-squat', 'legs-machine-press', 'core-plank']]
+        ]
+      },
+      {
+        title: 'Full Body — 3 Day',
+        notes: 'Repeat the full-body session on three non-consecutive days.',
+        days: [
+          ['Day 1', ['chest-dumbbell-press', 'back-row', 'legs-squat', 'core-plank']],
+          ['Day 2', ['chest-push-up', 'back-dumbbell-row', 'legs-machine-press', 'shoulder-press']],
+          ['Day 3', ['chest-press', 'back-cable-row', 'legs-bodyweight-squat', 'triceps-pushdown']]
+        ]
+      },
+      {
+        title: 'Upper / Lower — 4 Day',
+        notes: 'Alternate upper- and lower-body sessions across four training days.',
+        days: [
+          ['Day 1 — Upper', ['chest-press', 'back-row', 'shoulder-press', 'biceps-curl']],
+          ['Day 2 — Lower', ['legs-squat', 'legs-machine-press', 'core-plank']],
+          ['Day 3 — Upper', ['chest-dumbbell-press', 'back-cable-row', 'triceps-pushdown']],
+          ['Day 4 — Lower', ['legs-bodyweight-squat', 'core-cable-crunch', 'core-dead-bug']]
+        ]
+      }
+    ];
+    const hasTemplate = db.prepare(`SELECT 1 FROM workout_templates
+      WHERE gym_id = ? AND trainer_id = ? AND title = ?`);
+    const getExercise = db.prepare(`SELECT id FROM exercises
+      WHERE gym_id = ? AND source = 'curated' AND source_id = ?`);
+    const insertTemplate = db.prepare(`INSERT INTO workout_templates
+      (id, gym_id, trainer_id, title, notes) VALUES (?, ?, ?, ?, ?)`);
+    const insertExercise = db.prepare(`INSERT INTO template_exercises
+      (id, gym_id, template_id, exercise_id, day_label, sets, reps, rest_seconds, notes)
+      VALUES (?, ?, ?, ?, ?, 3, '8-12', 60, '')`);
+    runTransaction(db, () => {
+      for (const starter of starters) {
+        if (hasTemplate.get(gymId, trainerId, starter.title)) continue;
+        const exercises = starter.days.flatMap(([day, keys]) =>
+          keys.map((key) => ({ day, exercise: getExercise.get(gymId, key) })))
+          .filter((entry) => entry.exercise);
+        if (!exercises.length) continue;
+        const templateId = id();
+        insertTemplate.run(templateId, gymId, trainerId, starter.title, starter.notes);
+        for (const entry of exercises) {
+          insertExercise.run(id(), gymId, templateId, entry.exercise.id, entry.day);
+        }
+      }
+    });
+  }
+
+  if (process.env.NODE_ENV === 'production' && !options.tokenSecret && !process.env.TOKEN_SECRET) {
+    throw new Error('يجب ضبط TOKEN_SECRET في بيئة الإنتاج');
+  }
+  if (process.env.NODE_ENV === 'production' && !publicUrl) {
+    throw new Error('يجب ضبط PUBLIC_URL في بيئة الإنتاج لتوليد رمز استقبال صحيح');
+  }
+  const bootstrapUsername = process.env.BOOTSTRAP_ADMIN_USERNAME;
+  const bootstrapPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD;
+  if (Boolean(bootstrapUsername) !== Boolean(bootstrapPassword)) {
+    throw new Error('يجب ضبط BOOTSTRAP_ADMIN_USERNAME و BOOTSTRAP_ADMIN_PASSWORD معًا');
+  }
+  if (bootstrapUsername && bootstrapPassword && !db.prepare('SELECT 1 FROM users LIMIT 1').get()) {
+    if (bootstrapPassword.length < 12) throw new Error('يجب أن تتكون كلمة مرور مدير المنصة من ١٢ حرفًا على الأقل');
+    db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+      VALUES (?, NULL, ?, ?, ?, 'super_admin')`)
+      .run(id(), bootstrapUsername, hashPassword(bootstrapPassword), 'مدير المنصة');
+  }
+  if (process.env.NODE_ENV === 'production' && !db.prepare('SELECT 1 FROM users LIMIT 1').get()) {
+    throw new Error('أنشئ مدير المنصة أولًا عبر BOOTSTRAP_ADMIN_USERNAME و BOOTSTRAP_ADMIN_PASSWORD');
+  }
+
+  async function sendJson(response, status, data) {
+    response.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store'
+    });
+    response.end(JSON.stringify(data));
+  }
+
+  async function readBody(request) {
+    let raw = '';
+    for await (const chunk of request) {
+      raw += chunk;
+      if (raw.length > 1024 * 1024) fail(413, 'حجم الطلب أكبر من المسموح');
+    }
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw);
+    } catch {
+      fail(400, 'صيغة البيانات غير صحيحة');
+    }
+  }
+
+  function authorizedUser(request) {
+    const token = request.headers.authorization?.replace(/^Bearer\s+/i, '');
+    const claims = authenticateToken(token, secret);
+    if (!claims) fail(401, 'يرجى تسجيل الدخول أولًا');
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(claims.sub);
+    if (!user) fail(401, 'جلسة الدخول غير صالحة');
+    if (user.status !== 'active') fail(403, 'تم إيقاف هذا الحساب؛ يرجى التواصل مع إدارة الجيم');
+    if (user.role !== 'super_admin') checkGymActive(db, user.gym_id);
+    return user;
+  }
+
+  async function handleApi(request, response, url) {
+    const method = request.method;
+    const pathname = url.pathname;
+    const body = method === 'POST' || method === 'PATCH' ? await readBody(request) : {};
+
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      const { username, password } = validateCredentials(body);
+      const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+      if (!user || !verifyPassword(password, user.password_hash)) fail(401, 'اسم المستخدم أو كلمة المرور غير صحيحة');
+      if (user.status !== 'active') fail(403, 'تم إيقاف هذا الحساب؛ يرجى التواصل مع إدارة الجيم');
+      if (user.role !== 'super_admin') checkGymActive(db, user.gym_id);
+      return sendJson(response, 200, { token: createToken(user, secret), user: userView(user) });
+    }
+
+    const user = authorizedUser(request);
+    if (method === 'GET' && pathname === '/api/auth/me') {
+      return sendJson(response, 200, { user: userView(user) });
+    }
+
+    if (method === 'GET' && pathname === '/api/admin/gyms') {
+      requireRole(user, ['super_admin']);
+      const gyms = db.prepare(`
+        SELECT g.*, (SELECT COUNT(*) FROM members m WHERE m.gym_id = g.id) AS member_count,
+          CAST(julianday(g.renewal_date) - julianday(date('now')) AS INTEGER) AS renewal_days
+        FROM gyms g ORDER BY g.created_at DESC
+      `).all();
+      return sendJson(response, 200, { gyms });
+    }
+    if (method === 'POST' && pathname === '/api/admin/gyms') {
+      requireRole(user, ['super_admin']);
+      const gymId = id();
+      const gymName = requiredText(body.name, 'اسم الجيم');
+      const ownerUsername = requiredText(body.owner_username, 'اسم مستخدم صاحب الجيم', 64);
+      const ownerPassword = requiredText(body.owner_password, 'كلمة مرور صاحب الجيم', 200);
+      if (ownerPassword.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+      const cycle = body.billing_cycle || 'monthly';
+      if (!['monthly', 'annual'].includes(cycle)) fail(400, 'دورة الفوترة غير صحيحة');
+      const today = new Date().toISOString().slice(0, 10);
+      const start = body.subscription_start || today;
+      const renewal = body.renewal_date || addDays(start, cycle === 'annual' ? 365 : 30);
+      if (!validDate(start) || !validDate(renewal) || renewal < start) fail(400, 'تواريخ الاشتراك غير صحيحة');
+      const maxMembers = positiveInteger(body.max_members, 'حد المتدربين');
+      const price = positiveNumber(body.subscription_price ?? 0, 'سعر الاشتراك', true);
+      const ownerId = id();
+      if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(ownerUsername)) {
+        fail(409, 'اسم المستخدم مستخدم بالفعل');
+      }
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle,
+          subscription_price, renewal_date, max_members, qr_token)
+          VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)`)
+          .run(gymId, gymName, start, cycle, price, renewal, maxMembers, randomBytes(32).toString('base64url'));
+        db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+          VALUES (?, ?, ?, ?, ?, 'owner')`)
+          .run(ownerId, gymId, ownerUsername, hashPassword(ownerPassword),
+            requiredText(body.owner_name || gymName, 'اسم صاحب الجيم'));
+        seedTenantCatalog(db, gymId);
+      });
+      return sendJson(response, 201, { gym: db.prepare('SELECT * FROM gyms WHERE id = ?').get(gymId) });
+    }
+
+    const gymEdit = pathname.match(/^\/api\/admin\/gyms\/([^/]+)$/);
+    if (method === 'PATCH' && gymEdit) {
+      requireRole(user, ['super_admin']);
+      const gymId = decodeURIComponent(gymEdit[1]);
+      const gym = db.prepare('SELECT * FROM gyms WHERE id = ?').get(gymId);
+      if (!gym) fail(404, 'الجيم غير موجود');
+      const status = body.status ?? gym.status;
+      const cycle = body.billing_cycle ?? gym.billing_cycle;
+      const start = body.subscription_start ?? gym.subscription_start;
+      const renewal = body.renewal_date ?? gym.renewal_date;
+      const price = body.subscription_price ?? gym.subscription_price;
+      const quota = body.max_members ?? gym.max_members;
+      if (!['active', 'suspended'].includes(status) || !['monthly', 'annual'].includes(cycle)) {
+        fail(400, 'حالة الجيم أو دورة الفوترة غير صحيحة');
+      }
+      if (!validDate(start) || !validDate(renewal) || renewal < start) fail(400, 'تواريخ الاشتراك غير صحيحة');
+      const nextQuota = positiveInteger(quota, 'حد المتدربين');
+      const memberCount = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ?')
+        .get(gymId).count;
+      if (nextQuota < memberCount) fail(409, 'لا يمكن خفض الحد إلى أقل من عدد المتدربين الحالي');
+      db.prepare(`UPDATE gyms SET name = ?, status = ?, subscription_start = ?, billing_cycle = ?,
+        subscription_price = ?, renewal_date = ?, max_members = ? WHERE id = ?`)
+        .run(body.name === undefined ? gym.name : requiredText(body.name, 'اسم الجيم'),
+          status, start, cycle, positiveNumber(price, 'سعر الاشتراك', true),
+          renewal, nextQuota, gymId);
+      return sendJson(response, 200, { gym: db.prepare('SELECT * FROM gyms WHERE id = ?').get(gymId) });
+    }
+
+    if (method === 'GET' && pathname === '/api/plans') {
+      requireRole(user, ['owner', 'receptionist', 'member']);
+      const plans = user.role === 'owner'
+        ? db.prepare('SELECT * FROM plans WHERE gym_id = ? ORDER BY created_at DESC').all(user.gym_id)
+        : db.prepare("SELECT * FROM plans WHERE gym_id = ? AND status = 'active' ORDER BY created_at DESC").all(user.gym_id);
+      return sendJson(response, 200, { plans });
+    }
+    if (method === 'POST' && pathname === '/api/plans') {
+      requireRole(user, ['owner']);
+      const duration = positiveInteger(body.duration_days, 'مدة الباقة');
+      const sessions = body.total_sessions === undefined || body.total_sessions === null || body.total_sessions === '' ? null :
+        positiveInteger(body.total_sessions, 'عدد الحصص');
+      const sessionsPerWeek = body.sessions_per_week === undefined || body.sessions_per_week === null ||
+        body.sessions_per_week === '' ? null : positiveInteger(body.sessions_per_week, 'عدد الحصص الأسبوعية');
+      if (sessions !== null && sessionsPerWeek !== null) fail(400, 'اختر عدد حصص إجماليًا أو حدًا أسبوعيًا، وليس كليهما');
+      const planId = id();
+      db.prepare(`INSERT INTO plans (id, gym_id, name, duration_days, total_sessions, sessions_per_week, price)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(planId, user.gym_id, requiredText(body.name, 'اسم الباقة'), duration, sessions, sessionsPerWeek,
+          positiveNumber(body.price ?? 0, 'سعر الباقة', true));
+      return sendJson(response, 201, {
+        plan: db.prepare('SELECT * FROM plans WHERE gym_id = ? AND id = ?').get(user.gym_id, planId)
+      });
+    }
+    const planEdit = pathname.match(/^\/api\/plans\/([^/]+)$/);
+    if (method === 'PATCH' && planEdit) {
+      requireRole(user, ['owner']);
+      const planId = decodeURIComponent(planEdit[1]);
+      const plan = db.prepare('SELECT * FROM plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, planId);
+      if (!plan) fail(404, 'الباقة غير موجودة');
+      const name = body.name === undefined ? plan.name : requiredText(body.name, 'اسم الباقة');
+      const duration = body.duration_days === undefined ? plan.duration_days :
+        positiveInteger(body.duration_days, 'مدة الباقة');
+      const sessions = body.total_sessions === undefined ? plan.total_sessions :
+        body.total_sessions === null ? null : positiveInteger(body.total_sessions, 'عدد الحصص');
+      const sessionsPerWeek = body.sessions_per_week === undefined ? plan.sessions_per_week :
+        body.sessions_per_week === null ? null : positiveInteger(body.sessions_per_week, 'عدد الحصص الأسبوعية');
+      if (sessions !== null && sessionsPerWeek !== null) fail(400, 'اختر عدد حصص إجماليًا أو حدًا أسبوعيًا، وليس كليهما');
+      const price = body.price === undefined ? plan.price : positiveNumber(body.price, 'سعر الباقة', true);
+      const status = body.status ?? plan.status;
+      if (!['active', 'inactive'].includes(status)) fail(400, 'حالة الباقة غير صحيحة');
+      db.prepare(`UPDATE plans SET name = ?, duration_days = ?, total_sessions = ?, sessions_per_week = ?, price = ?, status = ?
+        WHERE gym_id = ? AND id = ?`).run(name, duration, sessions, sessionsPerWeek, price, status, user.gym_id, planId);
+      return sendJson(response, 200, { plan: { id: planId, name, duration_days: duration,
+        total_sessions: sessions, sessions_per_week: sessionsPerWeek, price, status } });
+    }
+
+    if (method === 'GET' && pathname === '/api/users') {
+      requireRole(user, ['owner']);
+      const users = db.prepare(`SELECT id, gym_id, username, name, role, status, created_at FROM users
+        WHERE gym_id = ? AND role IN ('owner', 'receptionist', 'trainer') ORDER BY created_at`)
+        .all(user.gym_id);
+      return sendJson(response, 200, { users });
+    }
+    if (method === 'POST' && pathname === '/api/users') {
+      requireRole(user, ['owner']);
+      const role = body.role;
+      if (!['receptionist', 'trainer'].includes(role)) fail(400, 'الدور الوظيفي غير صحيح');
+      const { username, password } = validateCredentials(body);
+      if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+      const userId = id();
+      try {
+        db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(userId, user.gym_id, username, hashPassword(password),
+            requiredText(body.name, 'الاسم'), role);
+      } catch (error) {
+        if (String(error.message).includes('UNIQUE')) fail(409, 'اسم المستخدم مستخدم بالفعل');
+        throw error;
+      }
+      return sendJson(response, 201, {
+        user: userView(db.prepare('SELECT * FROM users WHERE id = ? AND gym_id = ?').get(userId, user.gym_id))
+      });
+    }
+    const staffEdit = pathname.match(/^\/api\/users\/([^/]+)$/);
+    if (method === 'PATCH' && staffEdit) {
+      requireRole(user, ['owner']);
+      const staffId = decodeURIComponent(staffEdit[1]);
+      const staff = db.prepare(`SELECT * FROM users WHERE gym_id = ? AND id = ?
+        AND role IN ('receptionist', 'trainer')`).get(user.gym_id, staffId);
+      if (!staff) fail(404, 'حساب الموظف غير موجود');
+      const name = body.name === undefined ? staff.name : requiredText(body.name, 'الاسم');
+      const status = body.status === undefined ? staff.status : body.status;
+      if (!['active', 'inactive'].includes(status)) fail(400, 'حالة الحساب غير صحيحة');
+      let passwordHash = staff.password_hash;
+      if (body.password !== undefined) {
+        const password = requiredText(body.password, 'كلمة المرور', 200);
+        if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+        passwordHash = hashPassword(password);
+      }
+      db.prepare('UPDATE users SET name = ?, status = ?, password_hash = ? WHERE gym_id = ? AND id = ?')
+        .run(name, status, passwordHash, user.gym_id, staffId);
+      return sendJson(response, 200, {
+        user: userView(db.prepare('SELECT * FROM users WHERE gym_id = ? AND id = ?').get(user.gym_id, staffId))
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/members') {
+      requireRole(user, ['owner', 'receptionist', 'trainer', 'member']);
+      let members;
+      if (user.role === 'member') {
+        const member = memberForUser(db, user);
+        members = [memberSummary(db, user.gym_id, member.id)];
+      } else if (user.role === 'trainer') {
+        members = db.prepare(`SELECT m.id, m.gym_id, m.user_id, m.assigned_trainer_id, u.name, u.username
+          FROM members m JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+          WHERE m.gym_id = ? AND m.assigned_trainer_id = ? ORDER BY u.name`)
+          .all(user.gym_id, user.id).map((member) => memberSummary(db, user.gym_id, member.id));
+      } else {
+        members = db.prepare(`SELECT m.id, m.gym_id, m.user_id, m.assigned_trainer_id, u.name, u.username
+          FROM members m JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+          WHERE m.gym_id = ? ORDER BY m.created_at DESC`)
+          .all(user.gym_id).map((member) => memberSummary(db, user.gym_id, member.id));
+      }
+      return sendJson(response, 200, { members });
+    }
+    if (method === 'POST' && pathname === '/api/members') {
+      requireRole(user, ['owner', 'receptionist']);
+      const { username, password } = validateCredentials(body);
+      if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+      const plan = db.prepare('SELECT * FROM plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, body.plan_id);
+      if (!plan) fail(404, 'الباقة غير موجودة');
+      if (plan.status !== 'active') fail(409, 'هذه الباقة غير متاحة للتسجيل حاليًا');
+      const start = body.start_date || new Date().toISOString().slice(0, 10);
+      if (!validDate(start)) fail(400, 'تاريخ بداية الاشتراك غير صحيح');
+      const end = body.end_date || addDays(start, plan.duration_days);
+      if (!validDate(end) || end < start) fail(400, 'تاريخ انتهاء الاشتراك غير صحيح');
+      const sessions = body.total_sessions === undefined ? plan.total_sessions :
+        body.total_sessions === null ? null : positiveInteger(body.total_sessions, 'عدد الحصص');
+      const memberId = id();
+      const accountId = id();
+      const subId = id();
+      try {
+        runTransaction(db, () => {
+          ensureMemberQuota(db, user.gym_id);
+          db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+            VALUES (?, ?, ?, ?, ?, 'member')`)
+            .run(accountId, user.gym_id, username, hashPassword(password), requiredText(body.name, 'اسم المتدرب'));
+          const trainerId = body.assigned_trainer_id || null;
+          if (trainerId) {
+            const trainer = db.prepare(`SELECT id FROM users WHERE gym_id = ? AND id = ? AND role = 'trainer'`)
+              .get(user.gym_id, trainerId);
+            if (!trainer) fail(400, 'المدرب المحدد غير موجود في هذا الجيم');
+          }
+          db.prepare('INSERT INTO members (id, gym_id, user_id, assigned_trainer_id) VALUES (?, ?, ?, ?)')
+            .run(memberId, user.gym_id, accountId, trainerId);
+          const sessionsPerWeek = body.total_sessions === undefined ? plan.sessions_per_week : null;
+          db.prepare(`INSERT INTO subscriptions (id, gym_id, member_id, plan_id, start_date, end_date,
+            total_sessions, remaining_sessions, sessions_per_week, kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`)
+            .run(subId, user.gym_id, memberId, plan.id, start, end, sessions, sessions, sessionsPerWeek);
+          db.prepare(`INSERT INTO payments (id, gym_id, member_id, subscription_id, amount)
+            VALUES (?, ?, ?, ?, ?)`).run(id(), user.gym_id, memberId, subId, plan.price);
+        });
+      } catch (error) {
+        if (String(error.message).includes('UNIQUE')) fail(409, 'اسم المستخدم مستخدم بالفعل');
+        throw error;
+      }
+      return sendJson(response, 201, { member: memberSummary(db, user.gym_id, memberId) });
+    }
+
+    const memberEdit = pathname.match(/^\/api\/members\/([^/]+)$/);
+    if (method === 'PATCH' && memberEdit) {
+      requireRole(user, ['owner']);
+      const memberId = decodeURIComponent(memberEdit[1]);
+      scopedMember(db, user, memberId);
+      const trainerId = body.assigned_trainer_id || null;
+      if (trainerId) {
+        const trainer = db.prepare(`SELECT id FROM users
+          WHERE gym_id = ? AND id = ? AND role = 'trainer'`).get(user.gym_id, trainerId);
+        if (!trainer) fail(400, 'المدرب المحدد غير موجود في هذا الجيم');
+      }
+      db.prepare('UPDATE members SET assigned_trainer_id = ? WHERE gym_id = ? AND id = ?')
+        .run(trainerId, user.gym_id, memberId);
+      return sendJson(response, 200, { member: memberSummary(db, user.gym_id, memberId) });
+    }
+
+    const memberSubscription = pathname.match(/^\/api\/members\/([^/]+)\/subscriptions$/);
+    if (method === 'POST' && memberSubscription) {
+      requireRole(user, ['owner', 'receptionist']);
+      const memberId = decodeURIComponent(memberSubscription[1]);
+      scopedMember(db, user, memberId);
+      const plan = db.prepare('SELECT * FROM plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, body.plan_id);
+      if (!plan) fail(404, 'الباقة غير موجودة');
+      if (plan.status !== 'active') fail(409, 'هذه الباقة غير متاحة للتجديد حاليًا');
+      const start = body.start_date || new Date().toISOString().slice(0, 10);
+      if (!validDate(start)) fail(400, 'تاريخ بداية الاشتراك غير صحيح');
+      const end = body.end_date || addDays(start, plan.duration_days);
+      if (!validDate(end) || end < start) fail(400, 'تاريخ انتهاء الاشتراك غير صحيح');
+      const sessions = body.total_sessions === undefined ? plan.total_sessions :
+        body.total_sessions === null ? null : positiveInteger(body.total_sessions, 'عدد الحصص');
+      const subId = id();
+      runTransaction(db, () => {
+        const sessionsPerWeek = body.total_sessions === undefined ? plan.sessions_per_week : null;
+        db.prepare(`INSERT INTO subscriptions (id, gym_id, member_id, plan_id, start_date, end_date,
+          total_sessions, remaining_sessions, sessions_per_week, kind)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'renewal')`)
+          .run(subId, user.gym_id, memberId, plan.id, start, end, sessions, sessions, sessionsPerWeek);
+        db.prepare(`INSERT INTO payments (id, gym_id, member_id, subscription_id, amount)
+          VALUES (?, ?, ?, ?, ?)`)
+          .run(id(), user.gym_id, memberId, subId,
+            positiveNumber(body.amount ?? plan.price, 'المبلغ', true));
+      });
+      return sendJson(response, 201, { subscription: latestSubscription(db, user.gym_id, memberId) });
+    }
+
+    if (method === 'GET' && pathname === '/api/renewals') {
+      requireRole(user, ['owner', 'receptionist']);
+      const from = new Date().toISOString().slice(0, 10);
+      const until = addDays(from, 7);
+      const renewals = db.prepare(`
+        SELECT u.name, m.id AS member_id, s.id AS subscription_id, s.end_date, s.remaining_sessions,
+          p.name AS plan_name
+        FROM subscriptions s JOIN members m ON m.gym_id = s.gym_id AND m.id = s.member_id
+        JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+        JOIN plans p ON p.gym_id = s.gym_id AND p.id = s.plan_id
+        WHERE s.gym_id = ? AND s.status = 'active' AND s.end_date BETWEEN ? AND ?
+        ORDER BY s.end_date
+      `).all(user.gym_id, from, until);
+      return sendJson(response, 200, { renewals });
+    }
+
+    if (method === 'GET' && pathname === '/api/reception/qr') {
+      requireRole(user, ['owner', 'receptionist']);
+      const gym = db.prepare('SELECT id, name, qr_token FROM gyms WHERE id = ?').get(user.gym_id);
+      const origin = publicUrl || `http://${request.headers.host || `localhost:${process.env.PORT || 3000}`}`;
+      const checkInUrl = `${origin}/check-in?token=${encodeURIComponent(gym.qr_token)}`;
+      const qrCode = await QRCode.toDataURL(checkInUrl, { errorCorrectionLevel: 'M', margin: 2, width: 256 });
+      return sendJson(response, 200, { qr_code: qrCode, check_in_url: checkInUrl, gym_name: gym.name });
+    }
+
+    if (method === 'POST' && pathname === '/api/check-in') {
+      requireRole(user, ['member']);
+      const qrToken = requiredText(body.qr_token, 'رمز الاستقبال', 2000);
+      const gym = db.prepare('SELECT id, status FROM gyms WHERE qr_token = ?').get(qrToken);
+      if (!gym || gym.id !== user.gym_id) fail(403, 'رمز الاستقبال لا يتبع جيمك');
+      const member = memberForUser(db, user);
+      member.gym_status = gym.status;
+      member.user_status = user.status;
+      const result = recordCheckIn(db, user.gym_id, member, user.name);
+      return sendJson(response, result.approved ? 200 : 409, result);
+    }
+
+    if (method === 'POST' && pathname === '/api/reception/manual-check-in') {
+      requireRole(user, ['owner', 'receptionist']);
+      const member = db.prepare(`SELECT m.id, u.name AS member_name, u.status AS user_status,
+          g.status AS gym_status
+        FROM members m JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+        JOIN gyms g ON g.id = m.gym_id
+        WHERE m.gym_id = ? AND m.id = ?`)
+        .get(user.gym_id, requiredText(body.member_id, 'المتدرب'));
+      if (!member) fail(404, 'المتدرب غير موجود');
+      const result = recordCheckIn(db, user.gym_id, member, member.member_name);
+      return sendJson(response, result.approved ? 200 : 409, result);
+    }
+
+    if (method === 'GET' && pathname === '/api/occupancy') {
+      requireRole(user, ['owner', 'receptionist', 'trainer', 'member']);
+      const cutoff = new Date(Date.now() - occupancyMinutes * 60_000).toISOString();
+      const occupancy = db.prepare(`SELECT COUNT(*) AS count FROM checkins
+        WHERE gym_id = ? AND checked_in_at >= ?`).get(user.gym_id, cutoff).count;
+      return sendJson(response, 200, { occupancy, window_minutes: occupancyMinutes });
+    }
+
+    if (method === 'GET' && pathname === '/api/checkins/mine') {
+      requireRole(user, ['member']);
+      const member = memberForUser(db, user);
+      const checkins = db.prepare(`SELECT c.id, c.checked_in_at, p.name AS plan_name
+        FROM checkins c JOIN subscriptions s
+          ON s.gym_id = c.gym_id AND s.id = c.subscription_id
+        JOIN plans p ON p.gym_id = s.gym_id AND p.id = s.plan_id
+        WHERE c.gym_id = ? AND c.member_id = ?
+        ORDER BY c.checked_in_at DESC LIMIT 20`).all(user.gym_id, member.id);
+      return sendJson(response, 200, { checkins });
+    }
+
+    if (method === 'GET' && pathname === '/api/checkins/recent') {
+      requireRole(user, ['owner', 'receptionist']);
+      const after = url.searchParams.get('after') || new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+      const attempts = db.prepare(`SELECT id, member_name, approved, reason, package_name,
+          remaining_sessions, sessions_per_week, expiry_date, created_at
+        FROM checkin_attempts WHERE gym_id = ? AND created_at > ?
+        ORDER BY created_at DESC LIMIT 50`).all(user.gym_id, after);
+      return sendJson(response, 200, { attempts });
+    }
+
+    if (method === 'GET' && pathname === '/api/exercise-catalog') {
+      requireRole(user, ['owner', 'trainer']);
+      const query = (url.searchParams.get('q') || '').trim().toLocaleLowerCase();
+      const local = db.prepare(`SELECT id, name, name_ar, name_en, muscle_group, muscle_group_en,
+          equipment, equipment_en, level, source
+        FROM exercises WHERE gym_id = ? ORDER BY name LIMIT 100`).all(user.gym_id);
+      if (query.length < 2) {
+        return sendJson(response, 200, { local, external: [], external_status: 'query_required' });
+      }
+      try {
+        const { exercises: catalog, partial } = await loadWgerCatalog();
+        const licensed = catalog.filter((exercise) => exercise.source_license);
+        const nameMatches = licensed.filter((exercise) =>
+          exercise.name_en.toLocaleLowerCase().includes(query));
+        const nameMatchIds = new Set(nameMatches.map((exercise) => exercise.source_id));
+        const detailMatches = licensed.filter((exercise) =>
+          !nameMatchIds.has(exercise.source_id) &&
+          `${exercise.instructions_en} ${exercise.muscle_group_en} ${exercise.equipment_en}`
+            .toLocaleLowerCase().includes(query));
+        const external = [...nameMatches, ...detailMatches].slice(0, 20);
+        return sendJson(response, 200, { local, external, external_status: partial ? 'partial' : 'available' });
+      } catch (error) {
+        console.warn('wger exercise lookup unavailable:', error.message);
+        return sendJson(response, 200, { local, external: [], external_status: 'unavailable' });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/exercises/import') {
+      requireRole(user, ['owner', 'trainer']);
+      const sourceId = String(positiveInteger(body.source_id, 'معرف التمرين'));
+      const existing = db.prepare(`SELECT id FROM exercises
+        WHERE gym_id = ? AND source = 'wger' AND source_id = ?`).get(user.gym_id, sourceId);
+      if (existing) return sendJson(response, 200, { exercise: existing, already_imported: true });
+      try {
+        const upstream = await fetchExternal(
+          `https://wger.de/api/v2/exerciseinfo/${encodeURIComponent(sourceId)}/`,
+          { signal: AbortSignal.timeout(6000) }
+        );
+        if (!upstream.ok) fail(502, 'تعذر تحميل التمرين من مكتبة wger');
+        const external = mapWgerExercise(await upstream.json());
+        if (!external) fail(422, 'بيانات التمرين الخارجي غير مكتملة');
+        if (!external.source_license || !external.source_license_url) {
+          fail(422, 'بيانات ترخيص التمرين الخارجي غير مكتملة');
+        }
+        const exerciseId = id();
+        db.prepare(`INSERT INTO exercises
+          (id, gym_id, name, name_ar, name_en, instructions, instructions_en, image_url,
+            muscle_group, muscle_group_en, equipment, equipment_en, level, source, source_id,
+            source_license, source_license_url, source_author)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wger', ?, ?, ?, ?)`)
+          .run(exerciseId, user.gym_id, external.name_en, external.name_ar, external.name_en,
+            external.instructions_en, external.instructions_en, exerciseVisualPath,
+            external.muscle_group_en, external.muscle_group_en,
+            external.equipment_en, external.equipment_en, external.level, sourceId,
+            external.source_license, external.source_license_url, external.source_author);
+        return sendJson(response, 201, { exercise: { id: exerciseId, ...external } });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        console.warn('wger exercise import unavailable:', error.message);
+        fail(502, 'تعذر الاتصال بمكتبة التمارين؛ استخدم مكتبة الجيم المحفوظة');
+      }
+    }
+
+    if (method === 'GET' && pathname === '/api/exercises') {
+      requireRole(user, ['owner', 'receptionist', 'trainer', 'member']);
+      const exercises = db.prepare('SELECT * FROM exercises WHERE gym_id = ? ORDER BY name')
+        .all(user.gym_id).map((exercise) => ({
+          ...exercise,
+          alternatives: db.prepare(`SELECT e.id, e.name, e.name_ar, e.name_en FROM exercise_alternatives a
+            JOIN exercises e ON e.gym_id = a.gym_id AND e.id = a.alternative_id
+            WHERE a.gym_id = ? AND a.exercise_id = ? ORDER BY e.name`)
+            .all(user.gym_id, exercise.id)
+        }));
+      return sendJson(response, 200, { exercises });
+    }
+    if (method === 'POST' && pathname === '/api/exercises') {
+      requireRole(user, ['owner', 'trainer']);
+      const exerciseId = id();
+      const level = body.level || 'beginner';
+      if (!['beginner', 'intermediate', 'advanced'].includes(level)) fail(400, 'مستوى التمرين غير صحيح');
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO exercises
+          (id, gym_id, name, name_ar, name_en, instructions, instructions_en, image_url,
+            muscle_group, muscle_group_en, equipment, equipment_en, level, tips, tips_en)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(exerciseId, user.gym_id, requiredText(body.name, 'اسم التمرين'),
+            requiredText(body.name_ar || body.name, 'اسم التمرين'),
+            typeof body.name_en === 'string' ? body.name_en.slice(0, 200) : body.name,
+            requiredText(body.instructions, 'شرح التمرين', 5000),
+            typeof body.instructions_en === 'string' ? body.instructions_en.slice(0, 5000) : body.instructions,
+            exerciseVisualPath,
+            typeof body.muscle_group === 'string' ? body.muscle_group.slice(0, 100) : '',
+            typeof body.muscle_group_en === 'string' ? body.muscle_group_en.slice(0, 100) : '',
+            typeof body.equipment === 'string' ? body.equipment.slice(0, 100) : '',
+            typeof body.equipment_en === 'string' ? body.equipment_en.slice(0, 100) : '',
+            level, typeof body.tips === 'string' ? body.tips.slice(0, 2000) : '',
+            typeof body.tips_en === 'string' ? body.tips_en.slice(0, 2000) : '');
+        updateExerciseAlternatives(db, user.gym_id, exerciseId, body.alternatives);
+      });
+      return sendJson(response, 201, {
+        exercise: db.prepare('SELECT * FROM exercises WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, exerciseId)
+      });
+    }
+    const exerciseEdit = pathname.match(/^\/api\/exercises\/([^/]+)$/);
+    if (method === 'PATCH' && exerciseEdit) {
+      requireRole(user, ['owner', 'trainer']);
+      const exerciseId = decodeURIComponent(exerciseEdit[1]);
+      const exercise = db.prepare('SELECT * FROM exercises WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, exerciseId);
+      if (!exercise) fail(404, 'التمرين غير موجود');
+      const name = body.name === undefined ? exercise.name : requiredText(body.name, 'اسم التمرين');
+      const instructions = body.instructions === undefined ? exercise.instructions :
+        requiredText(body.instructions, 'شرح التمرين', 5000);
+      const imageUrl = exerciseVisualPath;
+      const level = body.level ?? exercise.level;
+      if (!['beginner', 'intermediate', 'advanced'].includes(level)) fail(400, 'مستوى التمرين غير صحيح');
+      const muscleGroup = body.muscle_group ?? exercise.muscle_group;
+      const muscleGroupEn = body.muscle_group_en ?? exercise.muscle_group_en;
+      const equipment = body.equipment ?? exercise.equipment;
+      const equipmentEn = body.equipment_en ?? exercise.equipment_en;
+      const tips = body.tips ?? exercise.tips;
+      const tipsEn = body.tips_en ?? exercise.tips_en;
+      const nameAr = body.name_ar ?? exercise.name_ar;
+      const nameEn = body.name_en ?? exercise.name_en;
+      const instructionsEn = body.instructions_en ?? exercise.instructions_en;
+      runTransaction(db, () => {
+        db.prepare(`UPDATE exercises SET name = ?, instructions = ?, image_url = ?,
+          name_ar = ?, name_en = ?, instructions_en = ?, muscle_group = ?, muscle_group_en = ?,
+          equipment = ?, equipment_en = ?, level = ?, tips = ?, tips_en = ?
+          WHERE gym_id = ? AND id = ?`)
+          .run(name, instructions, imageUrl, nameAr, nameEn, instructionsEn, muscleGroup,
+            muscleGroupEn, equipment, equipmentEn, level, tips, tipsEn, user.gym_id, exerciseId);
+        if (body.alternatives !== undefined) updateExerciseAlternatives(db, user.gym_id, exerciseId, body.alternatives);
+      });
+      return sendJson(response, 200, { exercise: { id: exerciseId, name, instructions,
+        image_url: imageUrl, muscle_group: muscleGroup, muscle_group_en: muscleGroupEn,
+        equipment, equipment_en: equipmentEn, level, tips } });
+    }
+    if (method === 'DELETE' && exerciseEdit) {
+      requireRole(user, ['owner']);
+      const exerciseId = decodeURIComponent(exerciseEdit[1]);
+      const result = db.prepare('DELETE FROM exercises WHERE gym_id = ? AND id = ?')
+        .run(user.gym_id, exerciseId);
+      if (!result.changes) fail(404, 'التمرين غير موجود');
+      return sendJson(response, 200, { deleted: true });
+    }
+
+    if (method === 'GET' && pathname === '/api/workout-templates') {
+      requireRole(user, ['owner', 'trainer']);
+      if (user.role === 'trainer') ensureStarterTemplates(user.gym_id, user.id);
+      const templates = user.role === 'owner'
+        ? db.prepare('SELECT * FROM workout_templates WHERE gym_id = ? ORDER BY created_at DESC')
+          .all(user.gym_id)
+        : db.prepare('SELECT * FROM workout_templates WHERE gym_id = ? AND trainer_id = ? ORDER BY created_at DESC')
+          .all(user.gym_id, user.id);
+      return sendJson(response, 200, { templates: templates.map((template) => ({
+        ...template,
+        exercises: db.prepare(`SELECT te.*, e.name AS exercise_name FROM template_exercises te
+          JOIN exercises e ON e.gym_id = te.gym_id AND e.id = te.exercise_id
+          WHERE te.gym_id = ? AND te.template_id = ? ORDER BY te.day_label, te.id`)
+          .all(user.gym_id, template.id)
+      })) });
+    }
+    if (method === 'POST' && pathname === '/api/workout-templates') {
+      requireRole(user, ['owner', 'trainer']);
+      const templateId = id();
+      const exercises = Array.isArray(body.exercises) ? body.exercises : [];
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO workout_templates (id, gym_id, trainer_id, title, notes)
+          VALUES (?, ?, ?, ?, ?)`)
+          .run(templateId, user.gym_id, user.id, requiredText(body.title, 'اسم القالب'),
+            typeof body.notes === 'string' ? body.notes.slice(0, 5000) : '');
+        for (const entry of exercises) {
+          const exercise = db.prepare('SELECT id FROM exercises WHERE gym_id = ? AND id = ?')
+            .get(user.gym_id, entry.exercise_id);
+          if (!exercise) fail(400, 'التمرين غير موجود في مكتبة هذا الجيم');
+          const restSeconds = Number(entry.rest_seconds ?? 60);
+          if (!Number.isInteger(restSeconds) || restSeconds < 0) fail(400, 'مدة الراحة غير صحيحة');
+          db.prepare(`INSERT INTO template_exercises
+            (id, gym_id, template_id, exercise_id, day_label, sets, reps, rest_seconds, target_weight, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(id(), user.gym_id, templateId, exercise.id,
+              typeof entry.day_label === 'string' ? entry.day_label.slice(0, 100) : 'Day 1',
+              positiveInteger(entry.sets, 'عدد الجولات'), requiredText(entry.reps, 'عدد التكرارات', 100),
+              restSeconds, entry.target_weight === undefined || entry.target_weight === null ||
+                entry.target_weight === '' ? null : positiveNumber(entry.target_weight, 'الوزن المستهدف', true),
+              typeof entry.notes === 'string' ? entry.notes.slice(0, 500) : '');
+        }
+      });
+      return sendJson(response, 201, { template: { id: templateId, title: body.title } });
+    }
+    const templateApply = pathname.match(/^\/api\/workout-templates\/([^/]+)\/apply$/);
+    if (method === 'POST' && templateApply) {
+      requireRole(user, ['owner', 'trainer']);
+      const templateId = decodeURIComponent(templateApply[1]);
+      const template = db.prepare('SELECT * FROM workout_templates WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, templateId);
+      if (!template || (user.role === 'trainer' && template.trainer_id !== user.id)) {
+        fail(404, 'قالب التدريب غير موجود');
+      }
+      const member = requireStaffMember(db, user, requiredText(body.member_id, 'المتدرب'));
+      const workoutId = id();
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO workout_plans (id, gym_id, member_id, trainer_id, title, notes)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(workoutId, user.gym_id, member.id, user.id, template.title, template.notes);
+        const exercises = db.prepare(`SELECT * FROM template_exercises
+          WHERE gym_id = ? AND template_id = ?`).all(user.gym_id, templateId);
+        for (const entry of exercises) {
+          insertWorkoutExercise(db, user.gym_id, workoutId, entry.exercise_id, entry);
+        }
+      });
+      return sendJson(response, 201, { workout: { id: workoutId, title: template.title } });
+    }
+
+    if (method === 'GET' && pathname === '/api/foods/catalog') {
+      requireRole(user, ['owner', 'trainer', 'member']);
+      const query = (url.searchParams.get('q') || '').trim().toLocaleLowerCase();
+      const local = db.prepare('SELECT * FROM foods WHERE gym_id = ? ORDER BY name')
+        .all(user.gym_id).filter((food) =>
+          !query || `${food.name} ${food.name_ar} ${food.name_en}`.toLocaleLowerCase().includes(query));
+      if (!query || !usdaApiKey) {
+        return sendJson(response, 200, {
+          local,
+          external: [],
+          external_status: usdaApiKey ? 'query_required' : 'local_only'
+        });
+      }
+      try {
+        const searchUrl = new URL('https://api.nal.usda.gov/fdc/v1/foods/search');
+        searchUrl.searchParams.set('api_key', usdaApiKey);
+        searchUrl.searchParams.set('query', url.searchParams.get('q'));
+        searchUrl.searchParams.set('pageSize', '12');
+        searchUrl.searchParams.set('dataType', 'Foundation,SR Legacy');
+        const upstream = await fetchExternal(searchUrl, { signal: AbortSignal.timeout(6000) });
+        if (!upstream.ok) throw new Error(`USDA responded ${upstream.status}`);
+        const payload = await upstream.json();
+        const external = (payload.foods || []).map(mapUsdaFood)
+          .filter((food) => food.name_en && food.source_id);
+        return sendJson(response, 200, { local, external, external_status: 'available' });
+      } catch (error) {
+        console.warn('USDA food lookup unavailable:', error.message);
+        return sendJson(response, 200, { local, external: [], external_status: 'unavailable' });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/foods/import') {
+      requireRole(user, ['owner', 'trainer']);
+      if (!usdaApiKey) fail(503, 'ابحث محليًا أو اضبط مفتاح USDA للاستيراد الخارجي');
+      const sourceId = String(positiveInteger(body.source_id, 'معرف الطعام'));
+      const existing = db.prepare(`SELECT id, name, name_ar, name_en FROM foods
+        WHERE gym_id = ? AND source = 'usda' AND source_id = ?`).get(user.gym_id, sourceId);
+      if (existing) return sendJson(response, 200, { food: existing, already_imported: true });
+      try {
+        const upstream = await fetchExternal(
+          `https://api.nal.usda.gov/fdc/v1/food/${encodeURIComponent(sourceId)}?api_key=${encodeURIComponent(usdaApiKey)}`,
+          { signal: AbortSignal.timeout(6000) }
+        );
+        if (!upstream.ok) fail(502, 'تعذر تحميل بيانات الطعام من USDA');
+        const food = mapUsdaFood(await upstream.json());
+        if (!food.name_en || !(food.calories || food.protein || food.carbs || food.fats)) {
+          fail(422, 'بيانات المغذيات الخارجية غير مكتملة');
+        }
+        const foodId = id();
+        db.prepare(`INSERT INTO foods (id, gym_id, name, name_ar, name_en, serving_label,
+          serving_weight_g, calories, protein, carbs, fats, source, source_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'usda', ?)`)
+          .run(foodId, user.gym_id, food.name_en, food.name_ar, food.name_en, food.serving_label,
+            food.serving_weight_g, food.calories, food.protein, food.carbs, food.fats, sourceId);
+        return sendJson(response, 201, { food: db.prepare('SELECT * FROM foods WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, foodId) });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        console.warn('USDA food import unavailable:', error.message);
+        fail(502, 'تعذر الاتصال بقاعدة USDA؛ استخدم الأطعمة المحفوظة محليًا');
+      }
+    }
+
+    if (method === 'GET' && pathname === '/api/foods') {
+      requireRole(user, ['owner', 'trainer', 'member']);
+      return sendJson(response, 200, {
+        foods: db.prepare('SELECT * FROM foods WHERE gym_id = ? ORDER BY name').all(user.gym_id)
+      });
+    }
+    if (method === 'POST' && pathname === '/api/foods') {
+      requireRole(user, ['owner', 'trainer']);
+      const foodId = id();
+      const nameAr = body.name_ar || body.name;
+      const nameEn = body.name_en || body.name;
+      db.prepare(`INSERT INTO foods (id, gym_id, name, name_ar, name_en, serving_label,
+        serving_weight_g, calories, protein, carbs, fats)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(foodId, user.gym_id, requiredText(nameAr, 'اسم الطعام'),
+          requiredText(nameAr, 'اسم الطعام'), requiredText(nameEn, 'اسم الطعام'),
+          requiredText(body.serving_label || 'serving', 'وحدة الحصة', 50),
+          positiveNumber(body.serving_weight_g ?? 100, 'وزن الحصة بالجرام'),
+          positiveNumber(body.calories ?? 0, 'السعرات', true),
+          positiveNumber(body.protein ?? 0, 'البروتين', true),
+          positiveNumber(body.carbs ?? 0, 'الكربوهيدرات', true),
+          positiveNumber(body.fats ?? 0, 'الدهون', true));
+      return sendJson(response, 201, {
+        food: db.prepare('SELECT * FROM foods WHERE gym_id = ? AND id = ?').get(user.gym_id, foodId)
+      });
+    }
+
+    const workouts = pathname.match(/^\/api\/members\/([^/]+)\/workouts$/);
+    if (workouts && method === 'GET') {
+      const member = requireStaffMember(db, user, decodeURIComponent(workouts[1]));
+      const plans = db.prepare(`SELECT * FROM workout_plans
+        WHERE gym_id = ? AND member_id = ? ORDER BY created_at DESC`)
+        .all(user.gym_id, member.id).map((plan) => ({
+          ...plan,
+          exercises: db.prepare(`SELECT we.*, e.name, e.name_ar, e.name_en, e.instructions,
+              e.instructions_en, e.image_url, e.muscle_group, e.muscle_group_en
+            FROM workout_exercises we JOIN exercises e
+              ON e.gym_id = we.gym_id AND e.id = we.exercise_id
+            WHERE we.gym_id = ? AND we.workout_plan_id = ?`)
+              .all(user.gym_id, plan.id).map((entry) => ({
+                ...entry,
+                alternatives: db.prepare(`SELECT e.id, e.name, e.name_ar, e.name_en,
+                    e.instructions, e.instructions_en FROM exercise_alternatives a
+                  JOIN exercises e ON e.gym_id = a.gym_id AND e.id = a.alternative_id
+                  WHERE a.gym_id = ? AND a.exercise_id = ?`)
+                  .all(user.gym_id, entry.exercise_id),
+                logs: db.prepare(`SELECT set_number, reps_completed, weight, completed_at FROM workout_logs
+                  WHERE gym_id = ? AND member_id = ? AND workout_exercise_id = ? AND session_date = date('now')
+                  ORDER BY set_number`).all(user.gym_id, member.id, entry.id)
+              }))
+        }));
+      return sendJson(response, 200, { workouts: plans });
+    }
+    if (workouts && method === 'POST') {
+      requireRole(user, ['owner', 'trainer']);
+      const member = requireStaffMember(db, user, decodeURIComponent(workouts[1]));
+      const title = requiredText(body.title, 'عنوان الخطة');
+      const planId = id();
+      const exercises = Array.isArray(body.exercises) ? body.exercises : [];
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO workout_plans (id, gym_id, member_id, trainer_id, title, notes)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(planId, user.gym_id, member.id, user.id, title,
+            typeof body.notes === 'string' ? body.notes.slice(0, 5000) : '');
+        for (const entry of exercises) {
+          const exercise = db.prepare('SELECT id FROM exercises WHERE gym_id = ? AND id = ?')
+            .get(user.gym_id, entry.exercise_id);
+          if (!exercise) fail(400, 'تأكد من اختيار تمرين تابع لهذا الجيم');
+          insertWorkoutExercise(db, user.gym_id, planId, exercise.id, entry);
+        }
+      });
+      return sendJson(response, 201, { workout: { id: planId, title } });
+    }
+    const workoutEdit = pathname.match(/^\/api\/workouts\/([^/]+)$/);
+    if (method === 'PATCH' && workoutEdit) {
+      requireRole(user, ['owner', 'trainer']);
+      const workoutId = decodeURIComponent(workoutEdit[1]);
+      const workout = db.prepare('SELECT * FROM workout_plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, workoutId);
+      if (!workout) fail(404, 'خطة التدريب غير موجودة');
+      if (user.role === 'trainer' && workout.trainer_id !== user.id) fail(404, 'خطة التدريب غير موجودة');
+      const title = body.title === undefined ? workout.title : requiredText(body.title, 'عنوان الخطة');
+      const notes = body.notes === undefined ? workout.notes :
+        (typeof body.notes === 'string' ? body.notes.slice(0, 5000) : fail(400, 'الملاحظات غير صحيحة'));
+      runTransaction(db, () => {
+        db.prepare('UPDATE workout_plans SET title = ?, notes = ? WHERE gym_id = ? AND id = ?')
+          .run(title, notes, user.gym_id, workoutId);
+        if (body.exercises !== undefined) {
+          if (!Array.isArray(body.exercises)) fail(400, 'قائمة التمارين غير صحيحة');
+          db.prepare('DELETE FROM workout_exercises WHERE gym_id = ? AND workout_plan_id = ?')
+            .run(user.gym_id, workoutId);
+          for (const entry of body.exercises) {
+            const exercise = db.prepare('SELECT id FROM exercises WHERE gym_id = ? AND id = ?')
+              .get(user.gym_id, entry.exercise_id);
+            if (!exercise) fail(400, 'تأكد من اختيار تمرين تابع لهذا الجيم');
+            insertWorkoutExercise(db, user.gym_id, workoutId, exercise.id, entry);
+          }
+        }
+      });
+      return sendJson(response, 200, { workout: { id: workoutId, title, notes } });
+    }
+    const workoutLog = pathname.match(/^\/api\/workouts\/([^/]+)\/exercises\/([^/]+)\/log$/);
+    if (method === 'POST' && workoutLog) {
+      requireRole(user, ['member']);
+      const member = memberForUser(db, user);
+      const planId = decodeURIComponent(workoutLog[1]);
+      const exerciseId = decodeURIComponent(workoutLog[2]);
+      const exercise = db.prepare(`SELECT we.* FROM workout_exercises we
+        JOIN workout_plans wp ON wp.gym_id = we.gym_id AND wp.id = we.workout_plan_id
+        WHERE we.gym_id = ? AND wp.member_id = ? AND wp.id = ? AND we.id = ?`)
+        .get(user.gym_id, member.id, planId, exerciseId);
+      if (!exercise) fail(404, 'تمرين الخطة غير موجود');
+      const setNumber = positiveInteger(body.set_number, 'رقم الجولة');
+      const reps = positiveInteger(body.reps_completed, 'عدد التكرارات');
+      const weight = positiveNumber(body.weight ?? 0, 'الوزن', true);
+      if (setNumber > exercise.sets) fail(400, 'رقم الجولة أكبر من عدد الجولات المحدد');
+      db.prepare(`INSERT INTO workout_logs
+        (id, gym_id, member_id, workout_exercise_id, session_date, set_number, reps_completed, weight)
+        VALUES (?, ?, ?, ?, date('now'), ?, ?, ?)
+        ON CONFLICT (gym_id, member_id, workout_exercise_id, session_date, set_number)
+        DO UPDATE SET reps_completed = excluded.reps_completed, weight = excluded.weight,
+          completed_at = datetime('now')`)
+        .run(id(), user.gym_id, member.id, exercise.id, setNumber, reps, weight);
+      return sendJson(response, 201, { saved: true, set_number: setNumber, reps_completed: reps, weight });
+    }
+
+    const nutrition = pathname.match(/^\/api\/members\/([^/]+)\/nutrition$/);
+    if (nutrition && method === 'GET') {
+      const member = requireStaffMember(db, user, decodeURIComponent(nutrition[1]));
+      const plans = db.prepare(`SELECT * FROM nutrition_plans
+        WHERE gym_id = ? AND member_id = ? ORDER BY updated_at DESC`)
+        .all(user.gym_id, member.id);
+      return sendJson(response, 200, {
+        nutrition_plans: plans.map((plan) => nutritionPlanView(db, user.gym_id, plan))
+      });
+    }
+    if (nutrition && method === 'POST') {
+      requireRole(user, ['owner', 'trainer']);
+      const member = requireStaffMember(db, user, decodeURIComponent(nutrition[1]));
+      const planId = id();
+      const target = (field, label) => body[field] === undefined || body[field] === null || body[field] === ''
+        ? null : positiveNumber(body[field], label, true);
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO nutrition_plans (id, gym_id, member_id, trainer_id, title, content,
+          target_calories, target_protein, target_carbs, target_fats)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(planId, user.gym_id, member.id, user.id, requiredText(body.title, 'عنوان الخطة الغذائية'),
+            typeof body.content === 'string' ? body.content.slice(0, 10000) : '',
+            target('target_calories', 'الهدف اليومي للسعرات'),
+            target('target_protein', 'هدف البروتين'),
+            target('target_carbs', 'هدف الكربوهيدرات'),
+            target('target_fats', 'هدف الدهون'));
+        if (body.meals !== undefined) insertNutritionMeals(db, user.gym_id, planId, body.meals);
+      });
+      const plan = db.prepare('SELECT * FROM nutrition_plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, planId);
+      return sendJson(response, 201, { nutrition_plan: nutritionPlanView(db, user.gym_id, plan) });
+    }
+    const nutritionEdit = pathname.match(/^\/api\/nutrition\/([^/]+)$/);
+    if (method === 'PATCH' && nutritionEdit) {
+      requireRole(user, ['owner', 'trainer']);
+      const planId = decodeURIComponent(nutritionEdit[1]);
+      const plan = db.prepare('SELECT * FROM nutrition_plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, planId);
+      if (!plan) fail(404, 'الخطة الغذائية غير موجودة');
+      if (user.role === 'trainer' && plan.trainer_id !== user.id) fail(404, 'الخطة الغذائية غير موجودة');
+      const title = body.title === undefined ? plan.title : requiredText(body.title, 'عنوان الخطة الغذائية');
+      const content = body.content === undefined ? plan.content :
+        typeof body.content === 'string' ? body.content.slice(0, 10000) : fail(400, 'محتوى الخطة غير صحيح');
+      const targets = ['target_calories', 'target_protein', 'target_carbs', 'target_fats']
+        .map((field) => body[field] === undefined ? plan[field] :
+          body[field] === null || body[field] === '' ? null : positiveNumber(body[field], 'هدف المغذيات', true));
+      runTransaction(db, () => {
+        db.prepare(`UPDATE nutrition_plans SET title = ?, content = ?, target_calories = ?,
+          target_protein = ?, target_carbs = ?, target_fats = ?, updated_at = datetime('now')
+          WHERE gym_id = ? AND id = ?`)
+          .run(title, content, ...targets, user.gym_id, planId);
+        if (body.meals !== undefined) {
+          if (!Array.isArray(body.meals)) fail(400, 'قائمة الوجبات غير صحيحة');
+          const mealIds = db.prepare('SELECT id FROM nutrition_meals WHERE gym_id = ? AND nutrition_plan_id = ?')
+            .all(user.gym_id, planId).map((meal) => meal.id);
+          for (const mealId of mealIds) {
+            db.prepare('DELETE FROM nutrition_items WHERE gym_id = ? AND meal_id = ?').run(user.gym_id, mealId);
+          }
+          db.prepare('DELETE FROM nutrition_meals WHERE gym_id = ? AND nutrition_plan_id = ?')
+            .run(user.gym_id, planId);
+          insertNutritionMeals(db, user.gym_id, planId, body.meals);
+        }
+      });
+      const updatedPlan = db.prepare('SELECT * FROM nutrition_plans WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, planId);
+      return sendJson(response, 200, { nutrition_plan: nutritionPlanView(db, user.gym_id, updatedPlan) });
+    }
+
+    if (method === 'GET' && pathname === '/api/complaints') {
+      requireRole(user, ['owner', 'receptionist', 'member']);
+      const complaints = user.role === 'member'
+        ? db.prepare(`SELECT c.*, u.name AS member_name FROM complaints c
+            JOIN members m ON m.gym_id = c.gym_id AND m.id = c.member_id
+            JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+            WHERE c.gym_id = ? AND c.member_id = ? ORDER BY c.created_at DESC`)
+          .all(user.gym_id, memberForUser(db, user).id)
+        : db.prepare(`SELECT c.*, u.name AS member_name FROM complaints c
+            JOIN members m ON m.gym_id = c.gym_id AND m.id = c.member_id
+            JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+            WHERE c.gym_id = ? ORDER BY c.created_at DESC`).all(user.gym_id);
+      return sendJson(response, 200, { complaints });
+    }
+    if (method === 'POST' && pathname === '/api/complaints') {
+      requireRole(user, ['member']);
+      const member = memberForUser(db, user);
+      const complaintId = id();
+      db.prepare(`INSERT INTO complaints (id, gym_id, member_id, created_by, message)
+        VALUES (?, ?, ?, ?, ?)`).run(complaintId, user.gym_id, member.id, user.id,
+          requiredText(body.message, 'تفاصيل الشكوى', 5000));
+      return sendJson(response, 201, { complaint: { id: complaintId, status: 'open' } });
+    }
+    const complaintEdit = pathname.match(/^\/api\/complaints\/([^/]+)$/);
+    if (method === 'PATCH' && complaintEdit) {
+      requireRole(user, ['owner', 'receptionist']);
+      const complaintId = decodeURIComponent(complaintEdit[1]);
+      const complaint = db.prepare('SELECT * FROM complaints WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, complaintId);
+      if (!complaint) fail(404, 'الشكوى غير موجودة');
+      const status = body.status ?? complaint.status;
+      if (!['open', 'in_progress', 'resolved'].includes(status)) fail(400, 'حالة الشكوى غير صحيحة');
+      const responseText = body.response === undefined ? complaint.response :
+        requiredText(body.response, 'الرد', 3000);
+      db.prepare('UPDATE complaints SET status = ?, response = ? WHERE gym_id = ? AND id = ?')
+        .run(status, responseText, user.gym_id, complaintId);
+      return sendJson(response, 200, { complaint: { id: complaintId, status, response: responseText } });
+    }
+
+    if (method === 'GET' && pathname === '/api/reports/financial') {
+      requireRole(user, ['owner']);
+      const today = new Date().toISOString().slice(0, 10);
+      const month = today.slice(0, 7);
+      const from = url.searchParams.get('from') || `${month}-01`;
+      const to = url.searchParams.get('to') || today;
+      if (!validDate(from) || !validDate(to) || from > to) fail(400, 'نطاق التقرير الزمني غير صحيح');
+      const revenue = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM payments
+        WHERE gym_id = ? AND substr(paid_at, 1, 10) BETWEEN ? AND ?`).get(user.gym_id, from, to).total;
+      const activeMembers = db.prepare(`SELECT COUNT(DISTINCT member_id) AS count FROM subscriptions
+        WHERE gym_id = ? AND status = 'active' AND start_date <= date('now') AND end_date >= date('now')`)
+        .get(user.gym_id).count;
+      const expiringMembers = db.prepare(`SELECT COUNT(DISTINCT member_id) AS count FROM subscriptions
+        WHERE gym_id = ? AND status = 'active' AND end_date BETWEEN date('now') AND date('now', '+7 day')`)
+        .get(user.gym_id).count;
+      const expiredMembers = db.prepare(`SELECT COUNT(DISTINCT member_id) AS count FROM subscriptions
+        WHERE gym_id = ? AND end_date BETWEEN ? AND ?`).get(user.gym_id, from, to).count;
+      const checkins = db.prepare(`SELECT COUNT(*) AS count FROM checkins
+        WHERE gym_id = ? AND substr(checked_in_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, from, to).count;
+      const subscriptionCounts = db.prepare(`SELECT kind, COUNT(*) AS count FROM subscriptions
+        WHERE gym_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ? GROUP BY kind`)
+        .all(user.gym_id, from, to);
+      const topPackages = db.prepare(`SELECT p.id, p.name, COUNT(s.id) AS subscriptions,
+          COALESCE(SUM(pay.amount), 0) AS revenue
+        FROM subscriptions s JOIN plans p ON p.gym_id = s.gym_id AND p.id = s.plan_id
+        LEFT JOIN payments pay ON pay.gym_id = s.gym_id AND pay.subscription_id = s.id
+        WHERE s.gym_id = ? AND substr(s.created_at, 1, 10) BETWEEN ? AND ?
+        GROUP BY p.id, p.name ORDER BY subscriptions DESC, revenue DESC LIMIT 5`)
+        .all(user.gym_id, from, to);
+      const checkinsByHour = db.prepare(`SELECT strftime('%H', checked_in_at) AS hour, COUNT(*) AS count
+        FROM checkins WHERE gym_id = ? AND substr(checked_in_at, 1, 10) BETWEEN ? AND ?
+        GROUP BY hour ORDER BY count DESC LIMIT 5`).all(user.gym_id, from, to);
+      const complaints = db.prepare(`SELECT status, COUNT(*) AS count FROM complaints
+        WHERE gym_id = ? GROUP BY status`).all(user.gym_id);
+      return sendJson(response, 200, { period: { from, to }, revenue, active_members: activeMembers,
+        expiring_members: expiringMembers, expired_members: expiredMembers,
+        checkins, new_subscriptions: subscriptionCounts.find((row) => row.kind === 'new')?.count || 0,
+        renewed_subscriptions: subscriptionCounts.find((row) => row.kind === 'renewal')?.count || 0,
+        top_packages: topPackages, peak_hours: checkinsByHour, complaints });
+    }
+
+    if (method === 'GET' && pathname === '/api/dashboard') {
+      if (user.role === 'super_admin') {
+        const stats = db.prepare(`SELECT COUNT(*) AS gyms,
+          SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_gyms,
+          SUM(CASE WHEN renewal_date BETWEEN date('now') AND date('now', '+30 day') THEN 1 ELSE 0 END) AS expiring_gyms,
+          (SELECT COUNT(*) FROM members) AS members FROM gyms`).get();
+        return sendJson(response, 200, { role: user.role, stats });
+      }
+      const occupancy = db.prepare(`SELECT COUNT(*) AS count FROM checkins
+        WHERE gym_id = ? AND checked_in_at >= ?`)
+        .get(user.gym_id, new Date(Date.now() - occupancyMinutes * 60_000).toISOString()).count;
+      if (user.role === 'member') {
+        const member = memberForUser(db, user);
+        const latest = subscriptionView(latestSubscription(db, user.gym_id, member.id));
+        return sendJson(response, 200, { role: user.role, occupancy,
+          subscription: latest, member_id: member.id });
+      }
+      if (user.role === 'trainer') {
+        const assigned = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ? AND assigned_trainer_id = ?')
+          .get(user.gym_id, user.id).count;
+        return sendJson(response, 200, { role: user.role, occupancy, assigned_members: assigned });
+      }
+      const memberCount = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ?').get(user.gym_id).count;
+      const renewals = db.prepare(`SELECT COUNT(*) AS count FROM subscriptions
+        WHERE gym_id = ? AND status = 'active' AND end_date BETWEEN date('now') AND date('now', '+7 day')`)
+        .get(user.gym_id).count;
+      const openComplaints = db.prepare(`SELECT COUNT(*) AS count FROM complaints
+        WHERE gym_id = ? AND status != 'resolved'`).get(user.gym_id).count;
+      return sendJson(response, 200, { role: user.role, occupancy, member_count: memberCount,
+        upcoming_renewals: renewals, open_complaints: openComplaints });
+    }
+
+    fail(404, 'المسار المطلوب غير موجود');
+  }
+
+  function memberSummary(database, gymId, memberId) {
+    const member = database.prepare(`SELECT m.id, m.gym_id, m.assigned_trainer_id,
+      u.name, u.username, u.id AS user_id FROM members m JOIN users u
+      ON u.gym_id = m.gym_id AND u.id = m.user_id WHERE m.gym_id = ? AND m.id = ?`)
+      .get(gymId, memberId);
+    return { ...member, subscription: subscriptionView(latestSubscription(database, gymId, memberId)) };
+  }
+
+  const server = createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url, 'http://localhost');
+      if (url.pathname.startsWith('/api/')) {
+        await handleApi(request, response, url);
+        return;
+      }
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        fail(405, 'طريقة الطلب غير مدعومة');
+      }
+      const pathname = url.pathname === '/check-in' ? '/index.html' :
+        url.pathname === '/' ? '/index.html' : url.pathname;
+      const publicFiles = new Map([
+        ['/index.html', resolve(publicDirectory, 'index.html')],
+        ['/app.js', resolve(publicDirectory, 'app.js')],
+        ['/locales.js', resolve(publicDirectory, 'locales.js')],
+        ['/style.css', resolve(publicDirectory, 'style.css')],
+        ['/assets/male-athlete.svg', resolve(publicDirectory, 'assets', 'male-athlete.svg')],
+        ['/vendor/html5-qrcode.min.js', resolve(moduleDirectory, '..', 'node_modules', 'html5-qrcode', 'html5-qrcode.min.js')]
+      ]);
+      const filePath = publicFiles.get(pathname);
+      if (!filePath) fail(404, 'الصفحة غير موجودة');
+      try {
+        const content = await readFile(filePath);
+        const type = pathname.endsWith('.js') ? 'text/javascript; charset=utf-8' :
+          pathname.endsWith('.css') ? 'text/css; charset=utf-8' :
+          pathname.endsWith('.svg') ? 'image/svg+xml; charset=utf-8' : 'text/html; charset=utf-8';
+        response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
+        response.end(request.method === 'HEAD' ? undefined : content);
+      } catch {
+        fail(404, 'الصفحة غير موجودة');
+      }
+    } catch (error) {
+      if (response.headersSent) {
+        response.end();
+        return;
+      }
+      const status = error instanceof HttpError ? error.status : 500;
+      if (status === 500) console.error(error);
+      response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+      response.end(JSON.stringify({ error: status === 500 ? 'حدث خطأ غير متوقع' : error.message }));
+    }
+  });
+
+  return { server, db };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  const { server } = createApp();
+  const port = Number(process.env.PORT || 3000);
+  server.listen(port, () => console.log(`Gym SaaS listening on http://localhost:${port}`));
+}

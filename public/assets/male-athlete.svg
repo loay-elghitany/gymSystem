@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" role="img" aria-labelledby="title desc">
+  <title id="title">Male athlete training</title>
+  <desc id="desc">Original flat illustration of a male athlete performing a barbell squat.</desc>
+  <rect width="360" height="240" rx="24" fill="#eaf3ef"/>
+  <path d="M56 202h248" stroke="#bfd3ca" stroke-width="8" stroke-linecap="round"/>
+  <g fill="#176b58">
+    <circle cx="181" cy="68" r="20"/>
+    <path d="M158 94c7-8 16-12 24-12s18 4 25 12l18 42-19 9-12-27-1 35h-23l-2-35-12 27-19-9 19-42z"/>
+    <path d="m160 139 20 4-18 50-18 23-14-10 15-26 15-41z"/>
+    <path d="m191 143 19-4 16 41 16 25-14 11-22-23-15-50z"/>
+    <path d="m151 99-26 20-28-4-1-12 23-1 20-20 12 17z"/>
+    <path d="m210 99 26 20 28-4 1-12-23-1-20-20-12 17z"/>
+    <path d="M80 99h200v8H80z"/>
+    <rect x="70" y="88" width="12" height="30" rx="4"/>
+    <rect x="58" y="82" width="10" height="42" rx="4"/>
+    <rect x="278" y="88" width="12" height="30" rx="4"/>
+    <rect x="292" y="82" width="10" height="42" rx="4"/>
+  </g>
+  <text x="180" y="226" fill="#176b58" font-family="Arial,sans-serif" font-size="12" font-weight="700" text-anchor="middle">MALE ATHLETE · TRAINING GUIDE</text>
+</svg>

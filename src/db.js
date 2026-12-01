@@ -1,0 +1,518 @@
+import { randomBytes, scryptSync } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { seedTenantCatalog } from './catalog.js';
+
+const demoAccounts = [
+  ['admin', 'Admin123!', 'مدير المنصة', 'super_admin', null],
+  ['owner', 'Owner123!', 'أحمد صاحب الجيم', 'owner', 'demo-gym'],
+  ['reception', 'Reception123!', 'موظف الاستقبال', 'receptionist', 'demo-gym'],
+  ['trainer', 'Trainer123!', 'كابتن التدريب', 'trainer', 'demo-gym'],
+  ['member', 'Member123!', 'محمد المتدرب', 'member', 'demo-gym']
+];
+
+export function hashPassword(password) {
+  const salt = randomBytes(16);
+  const hash = scryptSync(password, salt, 64);
+  return `${salt.toString('base64url')}.${hash.toString('base64url')}`;
+}
+
+export function verifyPassword(password, passwordHash) {
+  const [saltText, hashText] = passwordHash.split('.');
+  if (!saltText || !hashText) return false;
+  const expected = Buffer.from(hashText, 'base64url');
+  const actual = scryptSync(password, Buffer.from(saltText, 'base64url'), expected.length);
+  return actual.length === expected.length && actual.equals(expected);
+}
+
+export function createDatabase(
+  path = process.env.DB_PATH || 'data/gym.sqlite',
+  { seedDemo = process.env.NODE_ENV !== 'production' } = {}
+) {
+  if (path !== ':memory:') {
+    mkdirSync(dirname(path), { recursive: true });
+  }
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gyms (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+      subscription_start TEXT NOT NULL,
+      billing_cycle TEXT NOT NULL CHECK (billing_cycle IN ('monthly', 'annual')),
+      subscription_price REAL NOT NULL DEFAULT 0 CHECK (subscription_price >= 0),
+      renewal_date TEXT NOT NULL,
+      max_members INTEGER NOT NULL CHECK (max_members >= 0),
+      qr_token TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT REFERENCES gyms(id),
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('super_admin', 'owner', 'receptionist', 'trainer', 'member')),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      CHECK ((role = 'super_admin' AND gym_id IS NULL) OR (role != 'super_admin' AND gym_id IS NOT NULL))
+    );
+    CREATE TABLE IF NOT EXISTS plans (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      name TEXT NOT NULL,
+      duration_days INTEGER NOT NULL CHECK (duration_days > 0),
+      total_sessions INTEGER CHECK (total_sessions IS NULL OR total_sessions > 0),
+      sessions_per_week INTEGER CHECK (sessions_per_week IS NULL OR sessions_per_week > 0),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+      price REAL NOT NULL DEFAULT 0 CHECK (price >= 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS members (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      user_id TEXT NOT NULL,
+      assigned_trainer_id TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      UNIQUE (gym_id, user_id),
+      FOREIGN KEY (gym_id, user_id) REFERENCES users(gym_id, id),
+      FOREIGN KEY (gym_id, assigned_trainer_id) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      plan_id TEXT NOT NULL,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      total_sessions INTEGER CHECK (total_sessions IS NULL OR total_sessions > 0),
+      remaining_sessions INTEGER CHECK (remaining_sessions IS NULL OR remaining_sessions >= 0),
+      sessions_per_week INTEGER CHECK (sessions_per_week IS NULL OR sessions_per_week > 0),
+      kind TEXT NOT NULL DEFAULT 'new' CHECK (kind IN ('new', 'renewal')),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, plan_id) REFERENCES plans(gym_id, id),
+      CHECK ((total_sessions IS NULL AND remaining_sessions IS NULL) OR
+             (total_sessions IS NOT NULL AND remaining_sessions IS NOT NULL))
+    );
+    CREATE TABLE IF NOT EXISTS payments (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      subscription_id TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS checkins (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      subscription_id TEXT NOT NULL,
+      checked_in_at TEXT NOT NULL,
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS checkin_attempts (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT,
+      member_name TEXT NOT NULL,
+      approved INTEGER NOT NULL CHECK (approved IN (0, 1)),
+      reason TEXT NOT NULL,
+      package_name TEXT,
+      remaining_sessions INTEGER,
+      sessions_per_week INTEGER,
+      expiry_date TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS exercises (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      name TEXT NOT NULL,
+      name_ar TEXT NOT NULL DEFAULT '',
+      name_en TEXT NOT NULL DEFAULT '',
+      instructions TEXT NOT NULL,
+      instructions_en TEXT NOT NULL DEFAULT '',
+      image_url TEXT,
+      muscle_group TEXT NOT NULL DEFAULT '',
+      muscle_group_en TEXT NOT NULL DEFAULT '',
+      equipment TEXT NOT NULL DEFAULT '',
+      equipment_en TEXT NOT NULL DEFAULT '',
+      level TEXT NOT NULL DEFAULT 'beginner',
+      tips TEXT NOT NULL DEFAULT '',
+      tips_en TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'manual',
+      source_id TEXT,
+      source_license TEXT NOT NULL DEFAULT '',
+      source_license_url TEXT NOT NULL DEFAULT '',
+      source_author TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS exercise_alternatives (
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      exercise_id TEXT NOT NULL,
+      alternative_id TEXT NOT NULL,
+      PRIMARY KEY (gym_id, exercise_id, alternative_id),
+      FOREIGN KEY (gym_id, exercise_id) REFERENCES exercises(gym_id, id),
+      FOREIGN KEY (gym_id, alternative_id) REFERENCES exercises(gym_id, id),
+      CHECK (exercise_id != alternative_id)
+    );
+    CREATE TABLE IF NOT EXISTS workout_plans (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      trainer_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, trainer_id) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS workout_exercises (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      workout_plan_id TEXT NOT NULL,
+      exercise_id TEXT NOT NULL,
+      day_label TEXT NOT NULL DEFAULT 'Day 1',
+      sets INTEGER NOT NULL CHECK (sets > 0),
+      reps TEXT NOT NULL,
+      rest_seconds INTEGER NOT NULL DEFAULT 60 CHECK (rest_seconds >= 0),
+      target_weight REAL CHECK (target_weight IS NULL OR target_weight >= 0),
+      notes TEXT NOT NULL DEFAULT '',
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, workout_plan_id) REFERENCES workout_plans(gym_id, id),
+      FOREIGN KEY (gym_id, exercise_id) REFERENCES exercises(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS workout_logs (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      workout_exercise_id TEXT NOT NULL,
+      session_date TEXT NOT NULL,
+      set_number INTEGER NOT NULL CHECK (set_number > 0),
+      reps_completed INTEGER NOT NULL CHECK (reps_completed > 0),
+      weight REAL NOT NULL DEFAULT 0 CHECK (weight >= 0),
+      completed_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, workout_exercise_id) REFERENCES workout_exercises(gym_id, id),
+      UNIQUE (gym_id, member_id, workout_exercise_id, session_date, set_number)
+    );
+    CREATE TABLE IF NOT EXISTS workout_templates (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      trainer_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, trainer_id) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS template_exercises (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      template_id TEXT NOT NULL,
+      exercise_id TEXT NOT NULL,
+      day_label TEXT NOT NULL DEFAULT 'Day 1',
+      sets INTEGER NOT NULL CHECK (sets > 0),
+      reps TEXT NOT NULL,
+      rest_seconds INTEGER NOT NULL DEFAULT 60 CHECK (rest_seconds >= 0),
+      target_weight REAL CHECK (target_weight IS NULL OR target_weight >= 0),
+      notes TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (gym_id, template_id) REFERENCES workout_templates(gym_id, id),
+      FOREIGN KEY (gym_id, exercise_id) REFERENCES exercises(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS nutrition_plans (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      trainer_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      target_calories REAL CHECK (target_calories IS NULL OR target_calories >= 0),
+      target_protein REAL CHECK (target_protein IS NULL OR target_protein >= 0),
+      target_carbs REAL CHECK (target_carbs IS NULL OR target_carbs >= 0),
+      target_fats REAL CHECK (target_fats IS NULL OR target_fats >= 0),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, trainer_id) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS foods (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      name TEXT NOT NULL,
+      name_ar TEXT NOT NULL DEFAULT '',
+      name_en TEXT NOT NULL DEFAULT '',
+      serving_label TEXT NOT NULL DEFAULT 'serving',
+      serving_weight_g REAL NOT NULL DEFAULT 100 CHECK (serving_weight_g > 0),
+      calories REAL NOT NULL DEFAULT 0 CHECK (calories >= 0),
+      protein REAL NOT NULL DEFAULT 0 CHECK (protein >= 0),
+      carbs REAL NOT NULL DEFAULT 0 CHECK (carbs >= 0),
+      fats REAL NOT NULL DEFAULT 0 CHECK (fats >= 0),
+      source TEXT NOT NULL DEFAULT 'manual',
+      source_id TEXT,
+      UNIQUE (gym_id, id),
+      UNIQUE (gym_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS nutrition_meals (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      nutrition_plan_id TEXT NOT NULL,
+      meal_type TEXT NOT NULL CHECK (meal_type IN ('breakfast', 'lunch', 'dinner', 'snack')),
+      title TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, nutrition_plan_id) REFERENCES nutrition_plans(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS nutrition_items (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      meal_id TEXT NOT NULL,
+      food_id TEXT NOT NULL,
+      alternative_food_id TEXT,
+      quantity REAL NOT NULL DEFAULT 1 CHECK (quantity > 0),
+      quantity_g REAL CHECK (quantity_g IS NULL OR quantity_g > 0),
+      notes TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (gym_id, meal_id) REFERENCES nutrition_meals(gym_id, id),
+      FOREIGN KEY (gym_id, food_id) REFERENCES foods(gym_id, id),
+      FOREIGN KEY (gym_id, alternative_food_id) REFERENCES foods(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS complaints (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'resolved')),
+      response TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, created_by) REFERENCES users(gym_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_members_gym ON members(gym_id);
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_member ON subscriptions(gym_id, member_id, end_date);
+    CREATE INDEX IF NOT EXISTS idx_checkins_occupancy ON checkins(gym_id, checked_in_at);
+    CREATE INDEX IF NOT EXISTS idx_attempts_recent ON checkin_attempts(gym_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_complaints_gym ON complaints(gym_id, status);
+    CREATE INDEX IF NOT EXISTS idx_payments_gym ON payments(gym_id, paid_at);
+    CREATE INDEX IF NOT EXISTS idx_workout_logs_member ON workout_logs(gym_id, member_id, session_date);
+  `);
+  const workoutColumns = db.prepare('PRAGMA table_info(workout_exercises)').all();
+  const planColumns = db.prepare('PRAGMA table_info(plans)').all();
+  if (!planColumns.some((column) => column.name === 'sessions_per_week')) {
+    db.exec('ALTER TABLE plans ADD COLUMN sessions_per_week INTEGER');
+  }
+  if (!planColumns.some((column) => column.name === 'status')) {
+    db.exec("ALTER TABLE plans ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+  }
+  const subscriptionColumns = db.prepare('PRAGMA table_info(subscriptions)').all();
+  if (!subscriptionColumns.some((column) => column.name === 'sessions_per_week')) {
+    db.exec('ALTER TABLE subscriptions ADD COLUMN sessions_per_week INTEGER');
+  }
+  if (!subscriptionColumns.some((column) => column.name === 'kind')) {
+    db.exec("ALTER TABLE subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'renewal'");
+    db.exec(`UPDATE subscriptions SET kind = 'new' WHERE id IN (
+      SELECT s.id FROM subscriptions s WHERE s.rowid = (
+        SELECT MIN(first.rowid) FROM subscriptions first
+        WHERE first.gym_id = s.gym_id AND first.member_id = s.member_id
+      )
+    )`);
+  }
+  const exerciseColumns = db.prepare('PRAGMA table_info(exercises)').all();
+  for (const [column, definition] of [
+    ['name_ar', "TEXT NOT NULL DEFAULT ''"],
+    ['name_en', "TEXT NOT NULL DEFAULT ''"],
+    ['instructions_en', "TEXT NOT NULL DEFAULT ''"],
+    ['muscle_group', "TEXT NOT NULL DEFAULT ''"],
+    ['muscle_group_en', "TEXT NOT NULL DEFAULT ''"],
+    ['equipment', "TEXT NOT NULL DEFAULT ''"],
+    ['equipment_en', "TEXT NOT NULL DEFAULT ''"],
+    ['level', "TEXT NOT NULL DEFAULT 'beginner'"],
+    ['tips', "TEXT NOT NULL DEFAULT ''"],
+    ['tips_en', "TEXT NOT NULL DEFAULT ''"],
+    ['source', "TEXT NOT NULL DEFAULT 'manual'"],
+    ['source_id', 'TEXT'],
+    ['source_license', "TEXT NOT NULL DEFAULT ''"],
+    ['source_license_url', "TEXT NOT NULL DEFAULT ''"],
+    ['source_author', "TEXT NOT NULL DEFAULT ''"]
+  ]) {
+    if (!exerciseColumns.some((item) => item.name === column)) {
+      db.exec(`ALTER TABLE exercises ADD COLUMN ${column} ${definition}`);
+    }
+  }
+  const foodColumns = db.prepare('PRAGMA table_info(foods)').all();
+  for (const [column, definition] of [
+    ['name_ar', "TEXT NOT NULL DEFAULT ''"],
+    ['name_en', "TEXT NOT NULL DEFAULT ''"],
+    ['serving_weight_g', 'REAL NOT NULL DEFAULT 100'],
+    ['source', "TEXT NOT NULL DEFAULT 'manual'"],
+    ['source_id', 'TEXT']
+  ]) {
+    if (!foodColumns.some((item) => item.name === column)) {
+      db.exec(`ALTER TABLE foods ADD COLUMN ${column} ${definition}`);
+    }
+  }
+  const nutritionPlanColumns = db.prepare('PRAGMA table_info(nutrition_plans)').all();
+  for (const column of ['target_calories', 'target_protein', 'target_carbs', 'target_fats']) {
+    if (!nutritionPlanColumns.some((item) => item.name === column)) {
+      db.exec(`ALTER TABLE nutrition_plans ADD COLUMN ${column} REAL`);
+    }
+  }
+  const nutritionItemColumns = db.prepare('PRAGMA table_info(nutrition_items)').all();
+  if (!nutritionItemColumns.some((item) => item.name === 'quantity_g')) {
+    db.exec('ALTER TABLE nutrition_items ADD COLUMN quantity_g REAL');
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_food_source
+    ON foods(gym_id, source, source_id) WHERE source_id IS NOT NULL`);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_exercise_source
+    ON exercises(gym_id, source, source_id) WHERE source_id IS NOT NULL`);
+  db.exec(`UPDATE exercises SET image_url = '/assets/male-athlete.svg'
+    WHERE image_url IS NULL OR image_url != '/assets/male-athlete.svg'`);
+  db.exec(`UPDATE exercises SET name_ar = name WHERE name_ar = '';
+    UPDATE exercises SET name_en = name WHERE name_en = '';
+    UPDATE exercises SET instructions_en = instructions WHERE instructions_en = '';
+    UPDATE exercises SET muscle_group_en = muscle_group WHERE muscle_group_en = '';
+    UPDATE exercises SET equipment_en = equipment WHERE equipment_en = '';
+    UPDATE exercises SET tips_en = tips WHERE tips_en = '';
+    UPDATE foods SET name_ar = name WHERE name_ar = '';
+    UPDATE foods SET name_en = name WHERE name_en = '';`);
+  const attemptColumns = db.prepare('PRAGMA table_info(checkin_attempts)').all();
+  if (!attemptColumns.some((column) => column.name === 'package_name')) {
+    db.exec('ALTER TABLE checkin_attempts ADD COLUMN package_name TEXT');
+  }
+  if (!attemptColumns.some((column) => column.name === 'remaining_sessions')) {
+    db.exec('ALTER TABLE checkin_attempts ADD COLUMN remaining_sessions INTEGER');
+  }
+  if (!attemptColumns.some((column) => column.name === 'sessions_per_week')) {
+    db.exec('ALTER TABLE checkin_attempts ADD COLUMN sessions_per_week INTEGER');
+  }
+  if (!attemptColumns.some((column) => column.name === 'expiry_date')) {
+    db.exec('ALTER TABLE checkin_attempts ADD COLUMN expiry_date TEXT');
+  }
+  if (!workoutColumns.some((column) => column.name === 'day_label')) {
+    db.exec("ALTER TABLE workout_exercises ADD COLUMN day_label TEXT NOT NULL DEFAULT 'Day 1'");
+  }
+  if (!workoutColumns.some((column) => column.name === 'rest_seconds')) {
+    db.exec('ALTER TABLE workout_exercises ADD COLUMN rest_seconds INTEGER NOT NULL DEFAULT 60');
+  }
+  if (!workoutColumns.some((column) => column.name === 'target_weight')) {
+    db.exec('ALTER TABLE workout_exercises ADD COLUMN target_weight REAL');
+  }
+  const userColumns = db.prepare('PRAGMA table_info(users)').all();
+  if (!userColumns.some((column) => column.name === 'status')) {
+    db.exec(`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'
+      CHECK (status IN ('active', 'inactive'))`);
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_workout_exercises_gym_id
+    ON workout_exercises(gym_id, id)`);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_nutrition_plans_gym_id
+    ON nutrition_plans(gym_id, id)`);
+  if (seedDemo) seedDatabase(db);
+  for (const gym of db.prepare('SELECT id FROM gyms').all()) {
+    seedTenantCatalog(db, gym.id);
+  }
+  db.prepare(`UPDATE exercises SET name = ?, name_ar = ?, name_en = ?, instructions = ?,
+      instructions_en = ?, muscle_group = ?, muscle_group_en = ?, equipment = ?, equipment_en = ?,
+      level = ?, tips = ?, tips_en = ?
+    WHERE gym_id = 'demo-gym' AND id = 'demo-exercise'
+      AND name = 'القرفصاء بالبار' AND source = 'manual'`)
+    .run('Goblet Squat', 'قرفصاء الكأس بالدمبل', 'Goblet Squat',
+      'أمسك الدمبل أمام الصدر وانزل بثبات إلى القرفصاء ثم ادفع الأرض للعودة.',
+      'Hold a dumbbell at your chest, squat with control, then drive through the floor.',
+      'الأرجل', 'Legs', 'دمبل', 'dumbbell', 'beginner',
+      'أبقِ الجذع منتصبًا والركبتين بمحاذاة أصابع القدم.',
+      'Keep your torso upright and knees tracking over your toes.');
+  db.exec(`UPDATE exercises SET image_url = '/assets/male-athlete.svg'
+    WHERE image_url IS NULL OR image_url != '/assets/male-athlete.svg';
+    UPDATE exercises SET name_ar = name WHERE name_ar = '';
+    UPDATE exercises SET name_en = name WHERE name_en = '';
+    UPDATE exercises SET instructions_en = instructions WHERE instructions_en = '';
+    UPDATE exercises SET muscle_group_en = muscle_group WHERE muscle_group_en = '';
+    UPDATE exercises SET equipment_en = equipment WHERE equipment_en = '';
+    UPDATE exercises SET tips_en = tips WHERE tips_en = '';
+    UPDATE foods SET name_ar = name WHERE name_ar = '';
+    UPDATE foods SET name_en = name WHERE name_en = '';`);
+  return db;
+}
+
+function seedDatabase(db) {
+  if (db.prepare('SELECT 1 FROM users LIMIT 1').get()) return;
+
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const renewal = new Date(now);
+  renewal.setUTCFullYear(renewal.getUTCFullYear() + 1);
+  const renewalDate = renewal.toISOString().slice(0, 10);
+  const gymId = 'demo-gym';
+  const planId = 'demo-plan';
+  const ownerId = 'demo-owner';
+  const receptionId = 'demo-reception';
+  const trainerId = 'demo-trainer';
+  const memberUserId = 'demo-member-user';
+  const memberId = 'demo-member';
+  const subscriptionId = 'demo-subscription';
+  const gymQr = randomBytes(32).toString('base64url');
+  const passwordFor = (username) => demoAccounts.find(([login]) => login === username)[1];
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle, subscription_price,
+      renewal_date, max_members, qr_token) VALUES (?, ?, 'active', ?, 'annual', 12000, ?, 100, ?)`)
+      .run(gymId, 'نادي القوة الرياضي', today, renewalDate, gymQr);
+    const insertUser = db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+      VALUES (?, ?, ?, ?, ?, ?)`);
+    for (const [username, , name, role, tenant] of demoAccounts) {
+      const userId = role === 'super_admin' ? 'demo-admin' :
+        role === 'owner' ? ownerId :
+        role === 'receptionist' ? receptionId :
+        role === 'trainer' ? trainerId : memberUserId;
+      insertUser.run(userId, tenant, username, hashPassword(passwordFor(username)), name, role);
+    }
+    db.prepare(`INSERT INTO plans (id, gym_id, name, duration_days, total_sessions, price)
+      VALUES (?, ?, ?, 30, 12, 600)`).run(planId, gymId, 'اشتراك ١٢ حصة');
+    db.prepare(`INSERT INTO members (id, gym_id, user_id, assigned_trainer_id)
+      VALUES (?, ?, ?, ?)`).run(memberId, gymId, memberUserId, trainerId);
+    const expiry = new Date(now);
+    expiry.setUTCDate(expiry.getUTCDate() + 30);
+    db.prepare(`INSERT INTO subscriptions (id, gym_id, member_id, plan_id, start_date, end_date,
+      total_sessions, remaining_sessions) VALUES (?, ?, ?, ?, ?, ?, 12, 12)`)
+      .run(subscriptionId, gymId, memberId, planId, today, expiry.toISOString().slice(0, 10));
+    db.prepare(`INSERT INTO payments (id, gym_id, member_id, subscription_id, amount)
+      VALUES (?, ?, ?, ?, 600)`).run('demo-payment', gymId, memberId, subscriptionId);
+    db.prepare(`INSERT INTO exercises
+      (id, gym_id, name, name_ar, name_en, instructions, instructions_en, image_url,
+        muscle_group, muscle_group_en, equipment, equipment_en, level, tips, tips_en)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'demo-exercise', gymId, 'Goblet Squat', 'قرفصاء الكأس بالدمبل', 'Goblet Squat',
+      'أمسك الدمبل أمام الصدر وانزل بثبات إلى القرفصاء ثم ادفع الأرض للعودة.',
+      'Hold a dumbbell at your chest, squat with control, then drive through the floor.',
+      '/assets/male-athlete.svg', 'الأرجل', 'Legs', 'دمبل', 'dumbbell', 'beginner',
+      'أبقِ الجذع منتصبًا والركبتين بمحاذاة أصابع القدم.',
+      'Keep your torso upright and knees tracking over your toes.'
+    );
+    const insertFood = db.prepare(`INSERT INTO foods
+      (id, gym_id, name, name_ar, name_en, serving_label, serving_weight_g, calories,
+        protein, carbs, fats, source, source_id)
+      VALUES (?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, 'curated', ?)`);
+    insertFood.run('demo-food-chicken', gymId, 'صدر دجاج مشوي', 'صدر دجاج مشوي',
+      'Grilled chicken breast', '١٠٠ غرام', 165, 31, 0, 3.6, 'grilled-chicken');
+    insertFood.run('demo-food-rice', gymId, 'أرز مطبوخ', 'أرز مطبوخ',
+      'Cooked rice', '١٠٠ غرام', 130, 2.7, 28, 0.3, 'demo-white-rice');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
