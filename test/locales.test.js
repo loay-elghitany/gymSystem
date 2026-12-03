@@ -13,6 +13,20 @@ test('locale resources provide instant language direction and essential role lab
   assert.equal(localeText('Day 1 — Push', 'ar'), 'اليوم الأول — دفع');
   assert.equal(localeText('Push / Pull / Legs', 'ar'), 'دفع / سحب / أرجل');
   assert.equal(localeText('الحصة', 'en'), 'serving');
+  assert.equal(localeText('نقطة البيع', 'en'), 'Point of sale');
+  assert.equal(localeText('الراتب الأساسي', 'en'), 'Base salary');
+  assert.equal(localeText('تجميد الاشتراك', 'en'), 'Freeze membership');
+  assert.equal(localeText('ابدأ الآن / تسجيل الدخول', 'en'), 'Get started / Sign in');
+  assert.equal(localeText('الماليات', 'en'), 'Financials');
+  assert.equal(localeText('الباقات والاشتراكات', 'en'), 'Packages & subscriptions');
+  assert.equal(localeText('الموظفون والرواتب والإجازات', 'en'), 'Staff, payroll & leave');
+  assert.equal(localeText('الجيمات والحصص', 'en'), 'Gyms & quotas');
+  assert.equal(localeText('إضافة منتج للسلة', 'en'), 'Add product to cart');
+  assert.equal(localeText('مكملات', 'en'), 'Supplements');
+  assert.equal(localeText('إيصال بيع المتجر', 'en'), 'Store sale receipt');
+  assert.equal(localeText('لنجهّز مساحة ناديك', 'en'), "Let's set up your gym");
+  assert.equal(localeText('خصوصية كل نادٍ محفوظة. تجربة واحدة، فريق كامل.', 'en'),
+    "Every gym's data stays private. One experience for your whole team.");
   assert.equal(localeText('متن غير معروف', 'en'), 'متن غير معروف');
   assert.ok(Object.keys(locales.en.messages).length > 100);
 });

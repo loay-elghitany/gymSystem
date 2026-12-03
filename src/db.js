@@ -301,6 +301,121 @@ export function createDatabase(
       FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
       FOREIGN KEY (gym_id, created_by) REFERENCES users(gym_id, id)
     );
+    CREATE TABLE IF NOT EXISTS store_products (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      name_ar TEXT NOT NULL,
+      name_en TEXT NOT NULL,
+      category TEXT NOT NULL,
+      selling_price REAL NOT NULL CHECK (selling_price >= 0),
+      cost_price REAL NOT NULL CHECK (cost_price >= 0),
+      stock_quantity INTEGER NOT NULL DEFAULT 0 CHECK (stock_quantity >= 0),
+      low_stock_threshold INTEGER NOT NULL DEFAULT 5 CHECK (low_stock_threshold >= 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS store_sales (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT,
+      created_by TEXT NOT NULL,
+      payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'instapay_transfer', 'card')),
+      total REAL NOT NULL CHECK (total >= 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, created_by) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS store_sale_items (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      sale_id TEXT NOT NULL,
+      product_id TEXT NOT NULL,
+      quantity INTEGER NOT NULL CHECK (quantity > 0),
+      unit_price REAL NOT NULL CHECK (unit_price >= 0),
+      unit_cost REAL NOT NULL CHECK (unit_cost >= 0),
+      line_total REAL NOT NULL CHECK (line_total >= 0),
+      FOREIGN KEY (gym_id, sale_id) REFERENCES store_sales(gym_id, id),
+      FOREIGN KEY (gym_id, product_id) REFERENCES store_products(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS staff_compensation (
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      staff_id TEXT NOT NULL,
+      base_salary REAL NOT NULL DEFAULT 0 CHECK (base_salary >= 0),
+      commission_rate REAL NOT NULL DEFAULT 0 CHECK (commission_rate >= 0 AND commission_rate <= 100),
+      pay_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK (pay_cycle IN ('monthly', 'biweekly', 'weekly')),
+      bonus_rules TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (gym_id, staff_id),
+      FOREIGN KEY (gym_id, staff_id) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS leave_requests (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      staff_id TEXT NOT NULL,
+      leave_type TEXT NOT NULL CHECK (leave_type IN ('annual', 'sick', 'casual')),
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      reviewed_by TEXT,
+      reviewed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, staff_id) REFERENCES users(gym_id, id),
+      FOREIGN KEY (gym_id, reviewed_by) REFERENCES users(gym_id, id),
+      CHECK (end_date >= start_date)
+    );
+    CREATE TABLE IF NOT EXISTS payroll_adjustments (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      staff_id TEXT NOT NULL,
+      payroll_month TEXT NOT NULL,
+      adjustment_type TEXT NOT NULL CHECK (adjustment_type IN ('bonus', 'deduction', 'commission')),
+      amount REAL NOT NULL CHECK (amount >= 0),
+      description TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, staff_id) REFERENCES users(gym_id, id),
+      FOREIGN KEY (gym_id, created_by) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS payroll_payments (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      staff_id TEXT NOT NULL,
+      payroll_month TEXT NOT NULL,
+      base_salary REAL NOT NULL CHECK (base_salary >= 0),
+      commissions REAL NOT NULL CHECK (commissions >= 0),
+      bonuses REAL NOT NULL CHECK (bonuses >= 0),
+      deductions REAL NOT NULL CHECK (deductions >= 0),
+      net_amount REAL NOT NULL CHECK (net_amount >= 0),
+      paid_by TEXT NOT NULL,
+      paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, staff_id, payroll_month),
+      FOREIGN KEY (gym_id, staff_id) REFERENCES users(gym_id, id),
+      FOREIGN KEY (gym_id, paid_by) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS operating_expenses (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      category TEXT NOT NULL,
+      description TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      expense_date TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, created_by) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS subscription_freezes (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      subscription_id TEXT NOT NULL,
+      freeze_days INTEGER NOT NULL CHECK (freeze_days > 0),
+      reason TEXT NOT NULL,
+      frozen_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resumed_at TEXT,
+      FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id)
+    );
     CREATE INDEX IF NOT EXISTS idx_members_gym ON members(gym_id);
     CREATE INDEX IF NOT EXISTS idx_subscriptions_member ON subscriptions(gym_id, member_id, end_date);
     CREATE INDEX IF NOT EXISTS idx_checkins_occupancy ON checkins(gym_id, checked_in_at);
@@ -308,6 +423,11 @@ export function createDatabase(
     CREATE INDEX IF NOT EXISTS idx_complaints_gym ON complaints(gym_id, status);
     CREATE INDEX IF NOT EXISTS idx_payments_gym ON payments(gym_id, paid_at);
     CREATE INDEX IF NOT EXISTS idx_workout_logs_member ON workout_logs(gym_id, member_id, session_date);
+    CREATE INDEX IF NOT EXISTS idx_store_products_stock ON store_products(gym_id, stock_quantity);
+    CREATE INDEX IF NOT EXISTS idx_store_sales_date ON store_sales(gym_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_leave_requests_staff ON leave_requests(gym_id, staff_id, start_date);
+    CREATE INDEX IF NOT EXISTS idx_payroll_adjustments_month ON payroll_adjustments(gym_id, payroll_month, staff_id);
+    CREATE INDEX IF NOT EXISTS idx_expenses_date ON operating_expenses(gym_id, expense_date);
   `);
   const workoutColumns = db.prepare('PRAGMA table_info(workout_exercises)').all();
   const planColumns = db.prepare('PRAGMA table_info(plans)').all();
@@ -318,6 +438,16 @@ export function createDatabase(
     db.exec("ALTER TABLE plans ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
   }
   const subscriptionColumns = db.prepare('PRAGMA table_info(subscriptions)').all();
+  for (const [column, definition] of [
+    ['frozen_at', 'TEXT'],
+    ['frozen_until', 'TEXT'],
+    ['freeze_days', 'INTEGER'],
+    ['freeze_reason', "TEXT NOT NULL DEFAULT ''"]
+  ]) {
+    if (!subscriptionColumns.some((item) => item.name === column)) {
+      db.exec(`ALTER TABLE subscriptions ADD COLUMN ${column} ${definition}`);
+    }
+  }
   if (!subscriptionColumns.some((column) => column.name === 'sessions_per_week')) {
     db.exec('ALTER TABLE subscriptions ADD COLUMN sessions_per_week INTEGER');
   }

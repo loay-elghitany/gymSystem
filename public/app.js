@@ -35,11 +35,13 @@ let language = localStorage.getItem("gym_language") || "ar";
 let currentUser = null;
 let dashboard = null;
 let theme = localStorage.getItem("gym_theme") || "light";
+let currentFinancialReport = null;
 let recentAttemptIds = new Set();
 let pollTimer = null;
 let restTimer = null;
 let qrScanner = null;
 let scanActive = false;
+let pendingReceipt = null;
 
 const token = () => localStorage.getItem("gym_token");
 const t = (text) => localeText(text, language);
@@ -69,8 +71,8 @@ function localize(root = document) {
     const translated = localeText(trimmed, language);
     if (translated !== trimmed) node.nodeValue = value.replace(trimmed, translated);
   }
-  root.querySelectorAll?.("[placeholder], [aria-label], [title]").forEach((element) => {
-    for (const attribute of ["placeholder", "aria-label", "title"]) {
+  root.querySelectorAll?.("[placeholder], [aria-label], [title], [alt]").forEach((element) => {
+    for (const attribute of ["placeholder", "aria-label", "title", "alt"]) {
       if (element.hasAttribute(attribute)) {
         element.setAttribute(attribute, localeText(element.getAttribute(attribute), language));
       }
@@ -148,22 +150,122 @@ function toast(message, error = false) {
 
 function loginScreen() {
   app.innerHTML = `
-    <main class="login-wrap">
-      <form class="login-card" id="login-form">
-        <div class="login-tools">${themeButton()}${languageButton()}</div>
-        <div class="brand-mark">ج</div>
-        <h1>${ar.title}</h1>
-        <p class="muted">منصة واحدة لإدارة ناديك ومتابعة أعضائك</p>
-        <label class="field">${ar.username}<input name="username" autocomplete="username" required></label>
-        <label class="field">${ar.password}<input name="password" type="password" autocomplete="current-password" required></label>
-        <div id="login-error" class="notice error hidden" role="alert"></div>
-        <button class="button" type="submit" style="width:100%">${ar.login}</button>
-        <p class="hint" style="margin:16px 0 0">للتجربة المحلية: admin / Admin123! أو owner / Owner123!</p>
-      </form>
+    <main class="landing-shell">
+      <header class="landing-nav">
+        <a class="landing-brand" href="#landing-home"><span class="brand-mark">ج</span><span>${ar.title}</span></a>
+        <nav class="landing-links" aria-label="روابط الصفحة">
+          <a href="#landing-features">المزايا</a><a href="#landing-plans">الباقات</a>
+        </nav>
+        <div class="landing-tools">${themeButton()}${languageButton()}
+          <button type="button" class="button" data-open-login>${ar.login}</button></div>
+      </header>
+      <section class="landing-hero" id="landing-home">
+        <div class="landing-copy">
+          <span class="eyebrow">إدارة رياضية بمستوى جديد</span>
+          <h1>كل ما يحتاجه ناديك.<br><em>في منصة واحدة.</em></h1>
+          <p>من تسجيل الدخول برمز QR إلى الخطط التدريبية والتغذية والمبيعات والرواتب. تجربة موحدة لإدارة ناديك ومتابعة أعضائك بثقة.</p>
+          <div class="landing-actions">
+            <button type="button" class="button landing-primary" data-open-login>ابدأ الآن / تسجيل الدخول <span aria-hidden="true">↗</span></button>
+            <a class="button secondary" href="#landing-features">استكشف المزايا <span aria-hidden="true">↓</span></a>
+          </div>
+          <div class="landing-proof"><span class="proof-dot"></span> حضور مباشر · إشغال آخر ٩٠ دقيقة · بيانات كل جيم معزولة</div>
+        </div>
+        <div class="landing-visual" aria-label="معاينة تفاعلية للمنصة">
+          <div class="visual-glow"></div>
+          <div class="preview-card occupancy-preview">
+            <div class="preview-card-head"><span>الإشغال المباشر</span><span class="live-pill"><i></i> مباشر</span></div>
+            <div class="occupancy-preview-value"><strong data-preview-count>42</strong><span> / 60</span></div>
+            <div class="preview-track"><i data-preview-occupancy style="width:70%"></i></div>
+            <div class="preview-foot"><span>آخر ٩٠ دقيقة</span><span>الذروة ٦:٣٠ م</span></div>
+          </div>
+          <div class="preview-card macro-preview">
+            <div class="preview-card-head"><span>هدف التغذية اليومي</span><span class="macro-ring">${language === "ar" ? "٨٤٪" : "84%"}</span></div>
+            <strong>${language === "ar" ? "١٬٨٩٠" : "1,890"} <small>/ ${language === "ar" ? "٢٬٢٥٠" : "2,250"} kcal</small></strong>
+            <div class="macro-lines"><span>بروتين <i style="--progress:78%"></i></span><span>كربوهيدرات <i style="--progress:64%"></i></span></div>
+          </div>
+          <div class="preview-card qr-preview"><div class="qr-art" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div><strong>دخول أسرع.</strong><span>مسح QR وتأكيد فوري</span></div><span class="qr-spark">↗</span></div>
+          <button class="preview-checkin" type="button" data-preview-checkin>جرّب تسجيل الحضور <span>＋</span></button>
+        </div>
+      </section>
+      <section class="landing-section" id="landing-features">
+        <div class="section-intro"><span class="eyebrow">منظومة متكاملة</span><h2>أدوات واضحة. <em>نتائج أقوى.</em></h2>
+          <p>لكل عضو في فريقك مساحة عمل مصممة حسب دوره، مع بيانات آمنة لكل جيم.</p></div>
+        <div class="role-grid">
+          <article class="role-card"><span class="role-icon">✳</span><span class="eyebrow">المالك</span><h3>تحكم كامل، من مكان واحد</h3><p>تابع الأداء المالي، الاشتراكات، الموظفين، المخزون والربحية في لوحة واحدة.</p><span class="role-detail">تقارير · رواتب · نقاط بيع</span></article>
+          <article class="role-card"><span class="role-icon">⌁</span><span class="eyebrow">الاستقبال</span><h3>استقبال أسرع وأكثر سلاسة</h3><p>تحقق من الحضور، جدّد الاشتراكات، وأدر المبيعات ومتابعات الأعضاء.</p><span class="role-detail">QR · تجديد · مبيعات</span></article>
+          <article class="role-card"><span class="role-icon">↗</span><span class="eyebrow">المدرب</span><h3>خطط شخصية وتقدم ملموس</h3><p>أنشئ خطط التدريب والتغذية، وراجع الأداء والسجلات مع كل متدرب.</p><span class="role-detail">تمارين · تغذية · تقدم</span></article>
+          <article class="role-card"><span class="role-icon">◉</span><span class="eyebrow">العضو</span><h3>تجربة تدريب متصلة</h3><p>خططك، أهدافك الغذائية، حضورك وتقدمك متاحة من لوحة بسيطة وواضحة.</p><span class="role-detail">خطة · ماكروز · حضور</span></article>
+        </div>
+      </section>
+      <section class="landing-plans" id="landing-plans">
+        <div class="section-intro"><span class="eyebrow">باقات المنصة</span><h2>ابدأ بحجمك. <em>وتوسّع براحتك.</em></h2>
+          <p>سعات قابلة للتهيئة، مع فوترة شهرية أو سنوية. تواصل مع فريق المنصة لتحديد السعر والتجهيز.</p></div>
+        <div class="segmented-control billing-switch" role="group" aria-label="دورة الفوترة">
+          <button type="button" class="active" data-plan-billing="monthly">شهري</button><button type="button" data-plan-billing="annual">سنوي</button>
+        </div>
+        <div class="plan-grid">
+          <article class="plan-card"><span class="eyebrow">انطلاقة</span><h3>للنادي الصاعد</h3><div class="plan-quota">حتى <strong>${language === "ar" ? "١٠٠" : "100"}</strong> عضو</div><ul><li>إدارة الأعضاء والاشتراكات</li><li>حضور QR وإشغال مباشر</li><li>خطط التدريب والتغذية</li></ul><button class="button secondary" data-open-onboarding>استفسر عن الباقة</button></article>
+          <article class="plan-card featured"><span class="plan-ribbon">الأكثر تكاملًا</span><span class="eyebrow">أداء</span><h3>لنادٍ في نمو</h3><div class="plan-quota">حتى <strong>${language === "ar" ? "٥٠٠" : "500"}</strong> عضو</div><ul><li>كل مزايا انطلاقة</li><li>متجر ونقطة بيع</li><li>إدارة الموظفين والرواتب</li><li>تقارير مالية وتشغيلية</li></ul><button class="button" data-open-onboarding>استفسر عن الباقة</button></article>
+          <article class="plan-card"><span class="eyebrow">مؤسسات</span><h3>لشبكة أندية</h3><div class="plan-quota"><strong>سعة مخصصة</strong></div><ul><li>تهيئة حسب احتياجك</li><li>حدود أعضاء مرنة</li><li>إدارة موحدة لكل موقع</li></ul><button class="button secondary" data-open-onboarding>تواصل للتجهيز</button></article>
+        </div>
+        <p class="billing-note" data-billing-copy>متاح بفوترة شهرية · السعر يحدد حسب إعدادات المنصة</p>
+      </section>
+      <footer class="landing-footer"><a class="landing-brand" href="#landing-home"><span class="brand-mark">ج</span><span>${ar.title}</span></a>
+        <span>خصوصية كل نادٍ محفوظة. تجربة واحدة، فريق كامل.</span><button type="button" class="button secondary small" data-open-login>تسجيل الدخول</button></footer>
+      <dialog class="app-dialog onboarding-dialog" id="onboarding-modal">
+        <button type="button" class="dialog-close" data-close-dialog aria-label="إغلاق">×</button><span class="eyebrow">الخطوة التالية</span>
+        <h2>لنجهّز مساحة ناديك</h2><p>تُنشأ حسابات الأندية من خلال مدير المنصة لضمان إعداد آمن للمالك وسعة الأعضاء. سجّل الدخول أو تواصل مع مسؤول المنصة لديك لبدء التجهيز.</p>
+        <div class="actions"><button type="button" class="button" data-onboarding-login>تسجيل الدخول</button><button type="button" class="button secondary" data-close-dialog>العودة للباقات</button></div>
+      </dialog>
+      <dialog class="app-dialog login-modal" id="login-modal">
+        <button type="button" class="dialog-close" data-close-dialog aria-label="إغلاق">×</button>
+        <div class="login-card">
+          <div class="brand-mark">ج</div><span class="eyebrow">مرحبًا بعودتك</span><h2>${ar.login}</h2>
+          <p class="muted">سجّل الدخول إلى مساحة عمل ناديك.</p>
+          <form id="login-form">
+            <label class="field">${ar.username}<input name="username" autocomplete="username" required></label>
+            <label class="field">${ar.password}<input name="password" type="password" autocomplete="current-password" required></label>
+            <div id="login-error" class="notice error hidden" role="alert"></div>
+            <button class="button landing-primary" type="submit">تسجيل الدخول <span aria-hidden="true">↗</span></button>
+          </form>
+          <p class="hint">للتجربة المحلية: admin / Admin123! أو owner / Owner123!</p>
+        </div>
+      </dialog>
     </main>`;
   localize(app);
   bindLanguageButton();
   bindThemeButton();
+  document.querySelectorAll("[data-open-login]").forEach((button) => button.addEventListener("click", () => {
+    document.querySelector("#login-modal")?.showModal();
+  }));
+  document.querySelectorAll("[data-open-onboarding]").forEach((button) => button.addEventListener("click", () => {
+    document.querySelector("#onboarding-modal")?.showModal();
+  }));
+  document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => {
+    button.closest("dialog")?.close();
+  }));
+  document.querySelector("[data-onboarding-login]")?.addEventListener("click", () => {
+    document.querySelector("#onboarding-modal")?.close();
+    document.querySelector("#login-modal")?.showModal();
+  });
+  document.querySelectorAll("[data-plan-billing]").forEach((button) => button.addEventListener("click", () => {
+    document.querySelectorAll("[data-plan-billing]").forEach((item) => item.classList.toggle("active", item === button));
+    const annual = button.dataset.planBilling === "annual";
+    document.querySelector("[data-billing-copy]").textContent = localeText(
+      annual ? "متاح بفوترة سنوية · السعر يحدد حسب إعدادات المنصة" : "متاح بفوترة شهرية · السعر يحدد حسب إعدادات المنصة", language);
+  }));
+  document.querySelector("[data-preview-checkin]")?.addEventListener("click", (event) => {
+    const count = document.querySelector("[data-preview-count]");
+    const occupancy = document.querySelector("[data-preview-occupancy]");
+    if (count && occupancy) {
+      const next = Math.min(60, Number(count.dataset.value || count.textContent) + 1);
+      count.dataset.value = String(next);
+      count.textContent = number(next);
+      occupancy.style.width = `${Math.round(next / 60 * 100)}%`;
+      event.currentTarget.textContent = localeText("تم تسجيل حضور تجريبي ✓", language);
+    }
+  });
   document.querySelector("#login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = Object.fromEntries(new FormData(event.currentTarget));
@@ -269,12 +371,20 @@ function memberRows(members, includeActions = false) {
         : Number(subscription.remaining_sessions) === 0 ? "zero" : Number(subscription.remaining_sessions);
       return `<tr data-member-row data-member-status="${status}" data-member-expiry="${esc(subscription?.end_date || "")}"
         data-member-sessions="${esc(sessions)}"><td>${esc(member.name)}</td>
-      <td>${esc(localized(subscription, "plan_name") || subscription?.plan_name || "بدون اشتراك")}</td>
+      <td>${esc(localized(subscription, "plan_name") || subscription?.plan_name || "بدون اشتراك")}
+        ${subscription?.frozen_at ? `<span class="badge off">${localeText("مجمد", language)}</span>` : ""}</td>
       <td>${formatDate(member.subscription?.end_date)}</td>
       <td>${sessionSummary(member.subscription)}</td>
       ${includeActions ? `<td><div class="actions">${currentUser?.role === "trainer"
         ? `<button class="button small secondary" data-workout="${esc(member.id)}">الخطط</button>`
         : `${currentUser?.role === "receptionist" ? `<button class="button small" data-manual-checkin="${esc(member.id)}">تسجيل حضور يدوي</button>` : ""}
+        ${currentUser?.role === "owner" || currentUser?.role === "receptionist"
+          ? subscription?.frozen_at
+            ? `<button class="button small secondary" data-unfreeze-member="${esc(member.id)}">${localeText("استئناف الاشتراك", language)}</button>`
+            : subscription?.active
+              ? `<button class="button small secondary" data-freeze-member="${esc(member.id)}">${localeText("تجميد الاشتراك", language)}</button>`
+              : ""
+          : ""}
         <button class="button small secondary" data-renew="${esc(member.id)}">تجديد</button>`}</div></td>` : ""}</tr>`;
     })}`;
 }
@@ -334,18 +444,54 @@ function dashboardStats() {
     ${stat("الموجودون الآن", d.occupancy || 0)}`;
 }
 
+function breakdownBars(rows, total) {
+  return `<div class="breakdown-bars" role="img" aria-label="${localeText("توزيع الفترة المالية", language)}">
+    ${rows.map((row) => `<div class="breakdown-row"><div><span>${localeText(row.name, language)}</span><strong>${money(row.amount)}</strong></div>
+      <i><span style="width:${total > 0 ? Math.min(100, Math.round(row.amount / total * 100)) : 0}%"></span></i></div>`).join("")}</div>`;
+}
+
 function reportSummary(reports) {
+  currentFinancialReport = reports;
   const maxHourCount = Math.max(1, ...reports.peak_hours.map((row) => row.count));
   const complaintCount = reports.complaints.reduce((sum, item) => sum + item.count, 0);
-  return `<div class="form-grid">
+  const revenueRows = [
+    { name: "اشتراكات جديدة", amount: reports.revenue_breakdown.new_memberships },
+    { name: "تجديدات", amount: reports.revenue_breakdown.renewals },
+    { name: "مبيعات المتجر", amount: reports.revenue_breakdown.store_sales }
+  ];
+  const expenseRows = [
+    { name: "رواتب الموظفين", amount: reports.expense_breakdown.staff_payroll },
+    { name: "مصروفات التشغيل", amount: reports.expense_breakdown.operating_expenses },
+    { name: "تكلفة بضائع المتجر", amount: reports.expense_breakdown.store_cogs }
+  ];
+  return `<div class="actions report-actions">
+      <button type="button" class="button secondary small" data-report-csv>${localeText("تصدير CSV", language)}</button>
+      <button type="button" class="button secondary small" data-report-print>${localeText("طباعة التقرير", language)}</button>
+      </div>
+      <div class="form-grid">
       <div><span class="stat-label">الإيراد خلال الفترة</span><div class="stat-value">${money(reports.revenue)}</div></div>
+      <div><span class="stat-label">المصروفات خلال الفترة</span><div class="stat-value">${money(reports.expenses)}</div></div>
+      <div><span class="stat-label">صافي الربح</span><div class="stat-value">${money(reports.net_profit)}</div></div>
+      <div><span class="stat-label">مقارنة الفترة السابقة</span><div class="stat-value">${reports.revenue_change === null ? "—" : `${number(reports.revenue_change.toFixed(1))}%`}</div></div>
       <div><span class="stat-label">اشتراكات نشطة</span><div class="stat-value">${number(reports.active_members)}</div></div>
       <div><span class="stat-label">تنتهي خلال أسبوع</span><div class="stat-value">${number(reports.expiring_members)}</div></div>
       <div><span class="stat-label">اشتراكات منتهية</span><div class="stat-value">${number(reports.expired_members)}</div></div>
       <div><span class="stat-label">اشتراكات جديدة / مجددة</span><div class="stat-value">${number(reports.new_subscriptions)} / ${number(reports.renewed_subscriptions)}</div></div>
+      <div><span class="stat-label">معدل التجديد</span><div class="stat-value">${number(reports.renewal_rate.toFixed(1))}%</div></div>
       <div><span class="stat-label">الحضور في الفترة</span><div class="stat-value">${number(reports.checkins)}</div></div>
       <div><span class="stat-label">الشكاوى في جميع الحالات</span><div class="stat-value">${number(complaintCount)}</div></div>
       </div>
+      <p class="hint">${localeText("الفترة السابقة", language)} (${formatDate(reports.previous_period.from)} – ${formatDate(reports.previous_period.to)}):
+        ${localeText("الإيرادات", language)} ${money(reports.previous_period.revenue)} ·
+        ${localeText("المصروفات", language)} ${money(reports.previous_period.expenses)} ·
+        ${localeText("صافي الربح", language)} ${money(reports.previous_period.net_profit)}</p>
+      <h3>تفصيل الإيرادات</h3>${breakdownBars(revenueRows, reports.revenue)}
+      ${table(revenueRows, ["البند", "القيمة"], (row) => `<tr><td>${localeText(row.name, language)}</td><td>${money(row.amount)}</td></tr>`)}
+      <h3>تفصيل المصروفات</h3>${breakdownBars(expenseRows, reports.expenses)}
+      ${table(expenseRows, ["البند", "القيمة"], (row) => `<tr><td>${localeText(row.name, language)}</td><td>${money(row.amount)}</td></tr>`)}
+      <h3>أعضاء تنتهي اشتراكاتهم خلال ٧ أيام</h3>${table(reports.expiring_members_list,
+        ["المتدرب", "الباقة", "تاريخ الانتهاء"],
+        (row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.plan_name)}</td><td>${formatDate(row.end_date)}</td></tr>`)}
       <h3>أفضل الباقات</h3>${table(reports.top_packages, ["الباقة", "الاشتراكات", "الإيراد"],
         (row) => `<tr><td>${esc(row.name)}</td><td>${number(row.subscriptions)}</td><td>${money(row.revenue)}</td></tr>`)}
       <h3>أوقات الذروة (24 ساعة)</h3><div class="report-bars" role="img" aria-label="${localeText("رسم بياني للحضور حسب الساعة", language)}">
@@ -359,9 +505,9 @@ function reportSummary(reports) {
 async function renderOwner() {
   const today = new Date().toISOString().slice(0, 10);
   const firstOfMonth = `${today.slice(0, 7)}-01`;
-  const [members, plans, staff, reports] = await Promise.all([
+  const [members, plans, staff, reports, qr] = await Promise.all([
     api("/api/members"), api("/api/plans"), api("/api/users"),
-    api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`)
+    api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`), api("/api/reception/qr")
   ]);
   const trainers = staff.users.filter((item) => item.role === "trainer");
   const staffTable = table(staff.users.filter((item) => item.role !== "owner"),
@@ -371,8 +517,24 @@ async function renderOwner() {
       <td><div class="actions"><button class="button small secondary" data-staff-name="${esc(item.id)}">تعديل الاسم</button>
       <button class="button small ${item.status === "active" ? "danger" : ""}" data-staff-status="${esc(item.id)}" data-status="${item.status === "active" ? "inactive" : "active"}">
       ${item.status === "active" ? "إيقاف" : "تفعيل"}</button></div></td></tr>`);
-  return `
-    ${card("إضافة باقة اشتراك", `<form id="plan-form" class="form-grid">
+  const businessModules = await renderOwnerModules();
+  const followUps = members.members.filter((member) => {
+    const sub = member.subscription;
+    if (!sub) return false;
+    const days = sub.end_date ? Math.ceil((new Date(`${sub.end_date}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000) : Infinity;
+    return sub.status !== "frozen" && (sub.status === "expired" || days <= 7 ||
+      (sub.remaining_sessions !== null && Number(sub.remaining_sessions) <= 3));
+  });
+  const followUpTable = table(followUps, ["المتدرب", "سبب المتابعة", "تاريخ الانتهاء", "الحصص", "إجراء"], (member) => {
+    const sub = member.subscription;
+    const days = Math.ceil((new Date(`${sub.end_date}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000);
+    const reason = sub.status === "expired" || days < 0 ? localeText("اشتراك منتهي", language) :
+      days <= 7 ? `${number(days)} ${localeText("أيام حتى الانتهاء", language)}` : localeText("حصص قليلة", language);
+    return `<tr><td>${esc(member.name)}</td><td>${esc(reason)}</td>
+      <td>${formatDate(sub.end_date)}</td><td>${sessionSummary(sub)}</td>
+      <td><button type="button" class="button small secondary" data-renew="${esc(member.id)}">${localeText("تجديد", language)}</button></td></tr>`;
+  });
+  const packagePanel = `${card("إضافة باقة اشتراك", `<form id="plan-form" class="form-grid">
       <label class="field">اسم الباقة<input name="name" required placeholder="اشتراك شهري مفتوح"></label>
       <label class="field">المدة بالأيام<input name="duration_days" type="number" min="1" value="30" required></label>
       <label class="field">عدد الحصص <span class="hint">اتركه فارغًا للاشتراك المفتوح</span><input name="total_sessions" type="number" min="1"></label>
@@ -386,22 +548,56 @@ async function renderOwner() {
           data-name="${esc(p.name)}" data-duration="${p.duration_days}" data-sessions="${p.total_sessions ?? ""}"
           data-weekly="${p.sessions_per_week ?? ""}" data-plan-status="${p.status}" data-price="${p.price}">تعديل</button>
           <button class="button small ${p.status === "active" ? "danger" : ""}" data-plan-status-id="${esc(p.id)}" data-status="${p.status === "active" ? "inactive" : "active"}">
-          ${p.status === "active" ? "إيقاف" : "تفعيل"}</button></td></tr>`)}</div>`, "span-6")}
-    ${card("إضافة موظف", `<form id="staff-form" class="form-grid">
+          ${p.status === "active" ? "إيقاف" : "تفعيل"}</button></td></tr>`)}</div>`, "span-12")}
+    ${card("تسجيل متدرب جديد", memberForm(plans.plans.filter((plan) => plan.status === "active"), trainers), "span-6")}
+    ${card("الأعضاء والاشتراكات", memberRows(members.members, true), "span-6")}
+    ${card("قائمة المتابعة", followUpTable, "span-12")}`;
+  const staffForm = `<form id="staff-form" class="form-grid">
       <label class="field">${ar.name}<input name="name" required></label>
       <label class="field">${ar.username}<input name="username" required></label>
       <label class="field">${ar.password}<input name="password" type="password" minlength="8" required></label>
       <label class="field">الدور<select name="role"><option value="receptionist">الاستقبال</option><option value="trainer">المدرب</option></select></label>
-      <div class="field full"><button class="button">${ar.save}</button></div></form><hr>${staffTable}`, "span-6")}
-    ${card("تسجيل متدرب", memberForm(plans.plans.filter((plan) => plan.status === "active"), trainers), "span-6")}
-    ${card("المتدربون", memberRows(members.members, true), "span-6")}
-    ${card("التقارير المالية والتشغيلية", `<form id="report-filter" class="form-grid">
-      <label class="field">من تاريخ<input type="date" name="from" value="${firstOfMonth}" required></label>
-      <label class="field">إلى تاريخ<input type="date" name="to" value="${today}" required></label>
-      <button class="button">تحديث التقرير</button></form>
-      <div id="report-results">${reportSummary(reports)}</div>
-      `, "span-6")}
-    ${card("الشكاوى", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}`;
+      <label class="field">${localeText("الراتب الأساسي", language)}<input name="base_salary" type="number" min="0" step="0.01" value="0"></label>
+      <label class="field">${localeText("نسبة العمولة", language)} (%)<input name="commission_rate" type="number" min="0" max="100" step="0.1" value="0"></label>
+      <label class="field">${localeText("دورة الدفع", language)}<select name="pay_cycle"><option value="monthly">${localeText("شهري", language)}</option>
+        <option value="biweekly">${localeText("كل أسبوعين", language)}</option><option value="weekly">${localeText("أسبوعي", language)}</option></select></label>
+      <label class="field">${localeText("قواعد المكافآت", language)}<input name="bonus_rules"></label>
+      <div class="field full"><button class="button">${ar.save}</button></div></form>`;
+  return `<div class="span-12 workspace owner-workspace" data-tab-root="owner-workspace">
+    <nav class="workspace-tabs" role="tablist" aria-label="مساحة المالك">
+      <button class="workspace-tab active" role="tab" aria-selected="true" data-tab="owner-financials">الماليات</button>
+      <button class="workspace-tab" role="tab" aria-selected="false" data-tab="owner-packages">الباقات والاشتراكات</button>
+      <button class="workspace-tab" role="tab" aria-selected="false" data-tab="owner-store">المتجر ونقطة البيع</button>
+      <button class="workspace-tab" role="tab" aria-selected="false" data-tab="owner-staff">الموظفون والرواتب والإجازات</button>
+      <button class="workspace-tab" role="tab" aria-selected="false" data-tab="owner-settings">الشكاوى والإعدادات</button>
+    </nav>
+    <section class="workspace-panel active owner-panel" role="tabpanel" data-tab-panel="owner-financials">
+      <div class="grid owner-panel-grid">
+        ${card("التقارير المالية والتشغيلية", `<form id="report-filter" class="form-grid">
+          <label class="field">من تاريخ<input type="date" name="from" value="${firstOfMonth}" required></label>
+          <label class="field">إلى تاريخ<input type="date" name="to" value="${today}" required></label>
+          <button class="button">تحديث التقرير</button></form><div id="report-results">${reportSummary(reports)}</div>`, "span-8")}
+        <div class="span-4">${businessModules.expenses}</div>
+      </div>
+    </section>
+    <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-packages" hidden>
+      <div class="grid owner-panel-grid">${packagePanel}</div>
+    </section>
+    <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-store" hidden>
+      ${businessModules.store}
+    </section>
+    <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-staff" hidden>
+      <div class="grid owner-panel-grid">${card("إضافة موظف", staffForm + `<hr>${staffTable}`, "span-6")}
+        <div class="span-6 owner-staff-modules">${businessModules.people}</div></div>
+    </section>
+    <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-settings" hidden>
+      <div class="grid owner-panel-grid">
+        ${card("الشكاوى", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
+        ${card("نظرة عامة ورمز الجيم", `<div class="center"><img class="qr" src="${qr.qr_code}" alt="رمز QR ثابت لتسجيل الحضور">
+          <p class="hint">${esc(qr.gym_name)} · ${localeText("رمز استقبال ثابت", language)}</p></div>`, "span-6")}
+      </div>
+    </section>
+  </div>`;
 }
 
 function memberForm(plans, trainers) {
@@ -426,6 +622,15 @@ async function renderReception() {
     api("/api/reception/qr"), api("/api/members"), api("/api/renewals")
   ]);
   const plans = (await api("/api/plans")).plans;
+  const [storeModule, leaveModule] = await Promise.all([renderStoreModule(), renderStaffLeaveModule()]);
+  const today = new Date().toISOString().slice(0, 10);
+  const followUps = members.members.filter((member) => {
+    const sub = member.subscription;
+    if (!sub || sub.status === "frozen") return false;
+    const days = sub.end_date ? Math.ceil((new Date(`${sub.end_date}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000) : Infinity;
+    return sub.status === "expired" || days <= 7 ||
+      (sub.remaining_sessions !== null && Number(sub.remaining_sessions) <= 3);
+  });
   return `
     ${card("رمز الاستقبال الثابت", `<div class="center"><img class="qr" src="${qr.qr_code}" alt="رمز QR ثابت لتسجيل الحضور">
       <p class="hint">${esc(qr.gym_name)} — يُمسح من حساب المتدرب بعد تسجيل الدخول</p>
@@ -436,7 +641,188 @@ async function renderReception() {
     ${card("تجديدات خلال ٧ أيام", table(renewals.renewals, ["المتدرب", "الباقة", "تاريخ الانتهاء", "الحصص"],
       (row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.plan_name)}</td><td>${formatDate(row.end_date)}</td>
         <td>${sessionSummary(row)}</td></tr>`), "span-6")}
-    ${card("شكاوى المتدربين", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}`;
+    ${card("التجديدات والحصص المنخفضة", table(followUps, ["المتدرب", "الانتهاء", "الحصص", "إجراء"],
+      (member) => `<tr><td>${esc(member.name)}</td><td>${formatDate(member.subscription.end_date)}</td>
+        <td>${sessionSummary(member.subscription)}</td><td><button type="button" class="button secondary small" data-renew="${esc(member.id)}">${localeText("تجديد", language)}</button></td></tr>`), "span-6")}
+    ${card("شكاوى المتدربين", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
+    <div class="span-12 workspace" data-tab-root="reception-tools">
+      <nav class="workspace-tabs" role="tablist" aria-label="${localeText("أدوات الاستقبال", language)}">
+        <button class="workspace-tab active" role="tab" aria-selected="true" data-tab="reception-store">${localeText("المتجر ونقطة البيع", language)}</button>
+        <button class="workspace-tab" role="tab" aria-selected="false" data-tab="reception-leave">${localeText("الإجازات", language)}</button>
+      </nav>
+      <section class="workspace-panel active" role="tabpanel" data-tab-panel="reception-store">${storeModule}</section>
+      <section class="workspace-panel" role="tabpanel" data-tab-panel="reception-leave" hidden>${leaveModule}</section>
+    </div>`;
+}
+
+function cartLine(products) {
+  return `<div class="store-cart-line" data-cart-line>
+    <label class="field">${localeText("المنتج", language)}<select name="product_id" required>
+      ${products.map((product) => `<option value="${esc(product.id)}">${esc(localized(product, "name"))} · ${money(product.selling_price)} · ${localeText("المخزون", language)} ${number(product.stock_quantity)}</option>`).join("")}
+    </select></label>
+    <label class="field">${localeText("الكمية", language)}<input name="quantity" type="number" min="1" value="1" required></label>
+    <button type="button" class="icon-button" data-remove-cart-line aria-label="${localeText("إزالة المنتج", language)}">×</button>
+  </div>`;
+}
+
+async function renderStoreModule() {
+  const [inventory, sales, members] = await Promise.all([
+    api("/api/store/products"), api("/api/store/sales"), api("/api/members")
+  ]);
+  const products = inventory.products;
+  const inventoryTable = table(products, [
+    localeText("المنتج", language), localeText("التصنيف", language), localeText("سعر البيع", language),
+    localeText("سعر التكلفة", language), localeText("المخزون", language), localeText("إجراء", language)
+  ], (product) => `<tr class="${product.stock_quantity <= product.low_stock_threshold ? "low-stock-row" : ""}">
+    <td>${esc(localized(product, "name"))}${product.stock_quantity <= product.low_stock_threshold
+      ? `<span class="badge off">${localeText("مخزون منخفض", language)}</span>` : ""}</td>
+    <td>${esc(localeText(product.category, language))}</td><td>${money(product.selling_price)}</td>
+    <td>${money(product.cost_price)}</td><td>${number(product.stock_quantity)} / ${number(product.low_stock_threshold)}</td>
+    <td><button type="button" class="button secondary small" data-store-edit="${esc(product.id)}"
+      data-price="${product.selling_price}" data-cost="${product.cost_price}" data-stock="${product.stock_quantity}"
+      data-threshold="${product.low_stock_threshold}">${localeText("تعديل", language)}</button></td></tr>`);
+  const salesTable = table(sales.sales, [
+    localeText("التاريخ", language), localeText("العميل", language), localeText("طريقة الدفع", language),
+    localeText("الإجمالي", language), localeText("المنتجات", language), localeText("الإيصال", language)
+  ], (sale) => `<tr><td>${new Date(sale.created_at.replace(" ", "T") + "Z").toLocaleString(language === "ar" ? "ar-EG" : "en-GB")}</td>
+    <td>${esc(sale.member_name || localeText("عميل مباشر", language))}</td>
+    <td>${esc(localeText(sale.payment_method, language))}</td><td>${money(sale.total)}</td>
+    <td>${sale.items.map((item) => `${esc(localized(item, "name"))} × ${number(item.quantity)}`).join("، ")}</td>
+    <td><button type="button" class="button secondary small" data-sale-receipt="${esc(JSON.stringify(sale))}">${localeText("عرض", language)}</button></td></tr>`);
+  return `<div class="store-module">
+    ${card("إضافة منتج للمتجر", `<form id="store-product-form" class="form-grid">
+      <label class="field">${localeText("الاسم بالعربية", language)}<input name="name_ar" required></label>
+      <label class="field">${localeText("الاسم بالإنجليزية", language)}<input name="name_en" required></label>
+      <label class="field">${localeText("التصنيف", language)}<select name="category">
+        <option value="supplements">${localeText("مكملات", language)}</option><option value="drinks">${localeText("مشروبات", language)}</option>
+        <option value="snacks">${localeText("وجبات خفيفة", language)}</option><option value="gear">${localeText("ملابس ومعدات", language)}</option>
+        <option value="other">${localeText("أخرى", language)}</option></select></label>
+      <label class="field">${localeText("سعر البيع", language)}<input name="selling_price" type="number" min="0" step="0.01" required></label>
+      <label class="field">${localeText("سعر التكلفة", language)}<input name="cost_price" type="number" min="0" step="0.01" required></label>
+      <label class="field">${localeText("المخزون", language)}<input name="stock_quantity" type="number" min="0" value="0" required></label>
+      <label class="field">${localeText("حد التنبيه للمخزون", language)}<input name="low_stock_threshold" type="number" min="0" value="5" required></label>
+      <div class="field full"><button class="button">${localeText("إضافة منتج", language)}</button></div>
+    </form><hr>${inventoryTable}`, "span-12")}
+    ${card("نقطة البيع", `<form id="store-cart-form">
+      <div id="store-cart-lines" class="store-cart-lines">${cartLine(products)}</div>
+      <button type="button" class="button secondary small" data-add-cart-line>${localeText("إضافة منتج للسلة", language)}</button>
+      <div class="form-grid store-checkout-fields">
+        <label class="field">${localeText("ربط بمتدرب (اختياري)", language)}<select name="member_id">
+          <option value="">${localeText("عميل مباشر", language)}</option>
+          ${members.members.map((member) => `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join("")}
+        </select></label>
+        <label class="field">${localeText("طريقة الدفع", language)}<select name="payment_method">
+          <option value="cash">${localeText("نقدًا", language)}</option>
+          <option value="instapay_transfer">${localeText("تحويل إنستا باي", language)}</option>
+          <option value="card">${localeText("بطاقة", language)}</option></select></label>
+      </div>
+      <button class="button">${localeText("إتمام البيع", language)}</button>
+    </form>`, "span-6")}
+    ${card("الأكثر مبيعًا", table(sales.top_items, [localeText("المنتج", language), localeText("الكمية المباعة", language), localeText("الإيراد", language)],
+      (item) => `<tr><td>${esc(localized(item, "name"))}</td><td>${number(item.quantity_sold)}</td><td>${money(item.revenue)}</td></tr>`), "span-6")}
+    ${card("سجل مبيعات المتجر", salesTable, "span-12")}
+    <dialog class="app-dialog receipt-dialog" id="receipt-dialog">
+      <button type="button" class="dialog-close" data-close-dialog aria-label="${localeText("إغلاق", language)}">×</button>
+      <div id="receipt-content"></div>
+      <div class="actions receipt-actions"><button type="button" class="button" data-print-receipt>${localeText("طباعة الإيصال", language)}</button>
+        <button type="button" class="button secondary" data-close-dialog>${localeText("إغلاق", language)}</button></div>
+    </dialog>
+  </div>`;
+}
+
+async function renderOwnerModules() {
+  const today = new Date().toISOString().slice(0, 10);
+  const month = today.slice(0, 7);
+  const [staffResult, leaves, payroll, expenses] = await Promise.all([
+    api("/api/users"), api("/api/leaves"), api(`/api/payroll?month=${month}`), api("/api/expenses")
+  ]);
+  const staff = staffResult.users.filter((item) => ["trainer", "receptionist"].includes(item.role));
+  const compensationTable = table(staff, [
+    localeText("الموظف", language), localeText("الراتب الأساسي", language), localeText("نسبة العمولة", language),
+    localeText("دورة الدفع", language), localeText("قواعد المكافآت", language), localeText("حفظ", language)
+  ], (item) => `<tr><td>${esc(item.name)} · ${localeText(item.role === "trainer" ? "مدرب" : "استقبال", language)}</td>
+    <td><input data-compensation-field="base_salary" type="number" min="0" step="0.01" value="${item.base_salary}"></td>
+    <td><input data-compensation-field="commission_rate" type="number" min="0" max="100" step="0.1" value="${item.commission_rate}"></td>
+    <td><select data-compensation-field="pay_cycle">
+      <option value="monthly" ${item.pay_cycle === "monthly" ? "selected" : ""}>${localeText("شهري", language)}</option>
+      <option value="biweekly" ${item.pay_cycle === "biweekly" ? "selected" : ""}>${localeText("كل أسبوعين", language)}</option>
+      <option value="weekly" ${item.pay_cycle === "weekly" ? "selected" : ""}>${localeText("أسبوعي", language)}</option></select></td>
+    <td><input data-compensation-field="bonus_rules" value="${esc(item.bonus_rules)}"></td>
+    <td><button type="button" class="button small" data-save-compensation="${esc(item.id)}">${localeText("حفظ", language)}</button></td></tr>`);
+  const payrollTable = table(payroll.payroll, [
+    localeText("الموظف", language), localeText("الراتب الأساسي", language), localeText("العمولات", language),
+    localeText("المكافآت", language), localeText("الخصومات", language), localeText("صافي المستحق", language),
+    localeText("الحالة", language), localeText("إجراء", language)
+  ], (item) => `<tr><td>${esc(item.name)}</td><td>${money(item.base_salary)}</td><td>${money(item.commissions)}</td>
+    <td>${money(item.bonuses)}</td><td>${money(item.deductions)}</td><td>${money(item.net_amount)}</td>
+    <td>${localeText(item.payment_status, language)}</td><td>${item.payment_status === "paid" ? "—" :
+      `<button type="button" class="button small" data-payroll-pay="${esc(item.id)}">${localeText("تسجيل الدفع", language)}</button>`}</td></tr>`);
+  const leaveTable = table(leaves.requests, [
+    localeText("الموظف", language), localeText("نوع الإجازة", language), localeText("من", language),
+    localeText("إلى", language), localeText("السبب", language), localeText("الحالة", language), localeText("إجراء", language)
+  ], (item) => `<tr><td>${esc(item.staff_name)}</td><td>${localeText(item.leave_type, language)}</td>
+    <td>${formatDate(item.start_date)}</td><td>${formatDate(item.end_date)}</td><td>${esc(item.reason)}</td>
+    <td>${localeText(item.status, language)}</td><td>${item.status === "pending" ?
+      `<button class="button small" data-leave-review="${esc(item.id)}" data-status="approved">${localeText("موافقة", language)}</button>
+       <button class="button danger small" data-leave-review="${esc(item.id)}" data-status="rejected">${localeText("رفض", language)}</button>` : "—"}</td></tr>`);
+  const staffNames = new Map(staff.map((item) => [item.id, item.name]));
+  const leaveBalances = table(leaves.balances, [
+    localeText("الموظف", language), localeText("نوع الإجازة", language), localeText("الأيام المعتمدة", language)
+  ], (item) => `<tr><td>${esc(staffNames.get(item.staff_id) || item.staff_id)}</td>
+    <td>${localeText(item.leave_type, language)}</td><td>${number(item.days)}</td></tr>`);
+  const expenseTable = table(expenses.expenses, [
+    localeText("التاريخ", language), localeText("التصنيف", language), localeText("الوصف", language), localeText("المبلغ", language)
+  ], (item) => `<tr><td>${formatDate(item.expense_date)}</td><td>${localeText(item.category, language)}</td>
+    <td>${esc(item.description)}</td><td>${money(item.amount)}</td></tr>`);
+  const store = await renderStoreModule();
+  const people = `${card("ملفات التعويضات", compensationTable, "span-12")}
+      ${card("ملخص الرواتب الشهرية", `<form id="payroll-month-form" class="inline-month-form">
+        <label class="field">${localeText("الشهر", language)}<input name="month" type="month" value="${month}" required></label>
+        <button class="button secondary">${localeText("عرض الرواتب", language)}</button></form>
+        <div id="payroll-results">${payrollTable}</div>
+        <form id="payroll-adjustment-form" class="form-grid">
+          <label class="field">${localeText("الموظف", language)}<select name="staff_id" required>${staff.map((item) =>
+            `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("")}</select></label>
+          <label class="field">${localeText("الشهر", language)}<input type="month" name="month" value="${month}" required></label>
+          <label class="field">${localeText("نوع التعديل", language)}<select name="adjustment_type">
+            <option value="bonus">${localeText("مكافأة", language)}</option><option value="deduction">${localeText("خصم / غياب", language)}</option>
+            <option value="commission">${localeText("عمولة إضافية", language)}</option></select></label>
+          <label class="field">${localeText("المبلغ", language)}<input name="amount" type="number" min="0.01" step="0.01" required></label>
+          <label class="field full">${localeText("الوصف", language)}<input name="description" required></label>
+          <button class="button">${localeText("إضافة تعديل", language)}</button></form>`, "span-12")}
+      ${card("أرصدة الإجازات المعتمدة", leaveBalances, "span-6")}
+      ${card("طلبات الإجازة والسجل", leaveTable, "span-12")}`;
+  const expensePanel = `${card("تسجيل مصروف تشغيلي", `<form id="expense-form" class="form-grid">
+        <label class="field">${localeText("التصنيف", language)}<select name="category">
+          ${["rent", "utilities", "maintenance", "marketing", "supplies", "other"].map((category) =>
+            `<option value="${category}">${localeText(category, language)}</option>`).join("")}</select></label>
+        <label class="field">${localeText("التاريخ", language)}<input type="date" name="expense_date" value="${today}" required></label>
+        <label class="field">${localeText("المبلغ", language)}<input type="number" name="amount" min="0.01" step="0.01" required></label>
+        <label class="field">${localeText("الوصف", language)}<input name="description" required></label>
+        <button class="button">${localeText("حفظ المصروف", language)}</button>
+      </form>`, "span-12")}
+      ${card("سجل المصروفات", expenseTable, "span-12")}`;
+  return { store, people, expenses: expensePanel };
+}
+
+async function renderStaffLeaveModule() {
+  const leaves = await api("/api/leaves");
+  return `<div class="span-12 workspace">
+    ${card("طلب إجازة", `<form id="leave-request-form" class="form-grid">
+      <label class="field">${localeText("نوع الإجازة", language)}<select name="leave_type">
+        <option value="annual">${localeText("سنوية", language)}</option><option value="sick">${localeText("مرضية", language)}</option>
+        <option value="casual">${localeText("طارئة / عارضة", language)}</option></select></label>
+      <label class="field">${localeText("من", language)}<input type="date" name="start_date" required></label>
+      <label class="field">${localeText("إلى", language)}<input type="date" name="end_date" required></label>
+      <label class="field">${localeText("السبب", language)}<input name="reason" required></label>
+      <button class="button">${localeText("إرسال الطلب", language)}</button>
+    </form>`, "span-6")}
+    ${card("سجل إجازاتي", table(leaves.requests, [
+      localeText("نوع الإجازة", language), localeText("من", language), localeText("إلى", language),
+      localeText("السبب", language), localeText("الحالة", language)
+    ], (item) => `<tr><td>${localeText(item.leave_type, language)}</td><td>${formatDate(item.start_date)}</td>
+      <td>${formatDate(item.end_date)}</td><td>${esc(item.reason)}</td><td>${localeText(item.status, language)}</td></tr>`), "span-6")}
+  </div>`;
 }
 
 function attendanceRows(checkins) {
@@ -467,8 +853,9 @@ function bindWorkspaceTabs() {
 }
 
 async function renderTrainer() {
-  const [members, exercises, templates, foods] = await Promise.all([
-    api("/api/members"), api("/api/exercises"), api("/api/workout-templates"), api("/api/foods")
+  const [members, exercises, templates, foods, leavePanel] = await Promise.all([
+    api("/api/members"), api("/api/exercises"), api("/api/workout-templates"), api("/api/foods"),
+    renderStaffLeaveModule()
   ]);
   const memberOptions = members.members.map((member) =>
     `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join("");
@@ -484,6 +871,7 @@ async function renderTrainer() {
         <button type="button" class="workspace-tab active" role="tab" aria-selected="true" data-tab="trainer-members">${localeText("المتدربون", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-builder">${localeText("باني الخطط والقوالب", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-libraries">${localeText("المكتبات", language)}</button>
+        <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-leave">${localeText("الإجازات", language)}</button>
       </nav>
       <section class="workspace-panel active" role="tabpanel" data-tab-panel="trainer-members">
         ${card("المتدربون المسندون إليك", `<label class="field member-search-label">${localeText("بحث بالاسم أو اسم المستخدم", language)}
@@ -581,6 +969,7 @@ async function renderTrainer() {
           </section>
         </div>
       </section>
+      <section class="workspace-panel" role="tabpanel" data-tab-panel="trainer-leave" hidden>${leavePanel}</section>
     </div>
     <dialog class="member-drawer" id="trainer-member-drawer">
       <div class="drawer-header"><div><span class="eyebrow">${localeText("ملف المتدرب", language)}</span><h2 id="trainer-drawer-title"></h2></div>
@@ -689,41 +1078,107 @@ async function renderMember() {
 async function renderAdmin() {
   const result = await api("/api/admin/gyms");
   const gyms = result.gyms;
-  const gymTable = table(gyms, ["الجيم", "الحالة", "المتدربون", "الحد", "التجديد", "الإجراء"],
+  const gymTable = table(gyms, ["الجيم", "الخطة", "الأعضاء / الحد", "التجديد", "الحالة", "الإجراء"],
     (gym) => {
-      const quotaPercent = gym.max_members ? gym.member_count / gym.max_members : 1;
+      const quotaPercent = gym.max_members ? Math.min(1, gym.member_count / gym.max_members) : 1;
       const atRisk = quotaPercent >= 0.9 || gym.renewal_days <= 30;
-      return `<tr class="${atRisk ? "at-risk" : ""}"><td>${esc(gym.name)}
-        ${gym.renewal_days <= 30 ? `<span class="badge off">قرب موعد التجديد (${number(Math.max(gym.renewal_days, 0))} يوم)</span>` : ""}
-        ${quotaPercent >= 0.9 ? `<span class="badge off">اقترب حد الأعضاء (${Math.round(quotaPercent * 100)}%)</span>` : ""}</td>
-      <td><span class="badge ${gym.status === "active" ? "" : "off"}">${gym.status === "active" ? "نشط" : "موقوف"}</span></td>
-      <td>${number(gym.member_count)}</td><td>${number(gym.max_members)}</td><td>${formatDate(gym.renewal_date)}</td>
+      return `<tr class="${atRisk ? "at-risk" : ""}" data-gym-row="${esc(`${gym.name} ${gym.status} ${gym.billing_cycle}`.toLocaleLowerCase())}">
+      <td><strong>${esc(gym.name)}</strong><small class="table-subtitle">${esc(gym.id)}</small></td>
+      <td><span class="badge">${localeText(gym.billing_cycle, language)}</span><small class="table-subtitle">${money(gym.subscription_price)} / ${localeText(gym.billing_cycle, language)}</small></td>
+      <td><div class="quota-label"><strong>${number(gym.member_count)} / ${number(gym.max_members)}</strong><span>${Math.round(quotaPercent * 100)}%</span></div>
+        <div class="quota-track"><i class="${quotaPercent >= 0.9 ? "warning" : ""}" style="width:${Math.round(quotaPercent * 100)}%"></i></div></td>
+      <td>${formatDate(gym.renewal_date)}${gym.renewal_days <= 30 ? `<small class="table-subtitle badge off">${localeText("قرب موعد التجديد", language)} · ${number(Math.max(gym.renewal_days, 0))} ${localeText("يوم", language)}</small>` : ""}</td>
+      <td><span class="badge ${gym.status === "active" ? "" : "off"}">${localeText(gym.status === "active" ? "نشط" : "موقوف", language)}</span></td>
       <td><div class="actions"><button class="button small secondary" data-gym-edit="${esc(gym.id)}"
         data-name="${esc(gym.name)}" data-cycle="${esc(gym.billing_cycle)}" data-start="${esc(gym.subscription_start)}"
         data-renewal="${esc(gym.renewal_date)}" data-price="${gym.subscription_price}" data-quota="${gym.max_members}">تعديل الاشتراك</button>
-      <button class="button small ${gym.status === "active" ? "danger" : ""}" data-gym-status="${esc(gym.id)}" data-status="${gym.status === "active" ? "suspended" : "active"}">      ${gym.status === "active" ? "إيقاف" : "تفعيل"}</button></div></td></tr>`;
+      <button class="button small ${gym.status === "active" ? "danger" : ""}" data-gym-status="${esc(gym.id)}" data-status="${gym.status === "active" ? "suspended" : "active"}">${localeText(gym.status === "active" ? "إيقاف" : "تفعيل", language)}</button></div></td></tr>`;
     });
+  const riskGyms = gyms.filter((gym) => gym.renewal_days <= 30 ||
+    (gym.max_members === 0 || gym.member_count / gym.max_members >= 0.9));
+  const stats = dashboard.stats || {};
   return `
-    ${card("إضافة جيم جديد", `<form id="gym-form" class="form-grid">
-      <label class="field">اسم الجيم<input name="name" required></label>
-      <label class="field">اسم صاحب الجيم<input name="owner_name" required></label>
-      <label class="field">اسم المستخدم<input name="owner_username" required></label>
-      <label class="field">كلمة مرور صاحب الجيم<input name="owner_password" type="password" minlength="8" required></label>
-      <label class="field">دورة الفوترة<select name="billing_cycle"><option value="monthly">شهري</option><option value="annual">سنوي</option></select></label>
-      <label class="field">سعر الاشتراك<input name="subscription_price" type="number" min="0" value="0"></label>
-      <label class="field">الحد الأقصى للمتدربين<input name="max_members" type="number" min="1" value="100" required></label>
-      <div class="field full"><button class="button">${ar.save}</button></div></form>`, "span-4")}
-    ${card("إدارة الجيمات والاشتراكات", `${gymTable}<div id="gym-edit-wrap" class="hidden notice">
-      <form id="gym-edit-form" class="form-grid">
-      <input type="hidden" name="id">
-      <label class="field">اسم الجيم<input name="name" required></label>
-      <label class="field">دورة الفوترة<select name="billing_cycle"><option value="monthly">شهري</option><option value="annual">سنوي</option></select></label>
-      <label class="field">تاريخ البداية<input name="subscription_start" type="date" required></label>
-      <label class="field">تاريخ التجديد / الانتهاء<input name="renewal_date" type="date" required></label>
-      <label class="field">سعر الاشتراك<input name="subscription_price" type="number" min="0" step="0.01" required></label>
-      <label class="field">الحد الأقصى للمتدربين<input name="max_members" type="number" min="1" required></label>
-      <div class="field full actions"><button class="button">حفظ التعديلات</button>
-      <button id="cancel-gym-edit" class="button secondary" type="button">إلغاء</button></div></form></div>`, "span-8")}`;
+    <div class="span-12 workspace admin-workspace" data-tab-root="admin-workspace">
+      <nav class="workspace-tabs" role="tablist" aria-label="مساحة مدير المنصة">
+        <button class="workspace-tab active" role="tab" aria-selected="true" data-tab="admin-overview">نظرة عامة</button>
+        <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-gyms">الجيمات والحصص</button>
+        <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-create">إنشاء جيم</button>
+      </nav>
+      <section class="workspace-panel active admin-panel" role="tabpanel" data-tab-panel="admin-overview">
+        <div class="grid admin-kpis">
+          ${stat("إجمالي الجيمات", number(stats.gyms))}${stat("الجيمات النشطة", number(stats.active_gyms))}
+          ${stat("الجيمات الموقوفة", number(stats.suspended_gyms))}${stat("تجديد خلال ٣٠ يومًا", number(stats.expiring_gyms))}
+          ${stat("قرب حد الأعضاء", number(stats.gyms_near_quota))}
+          ${stat("إجمالي إيراد الخطط", money(stats.total_plan_revenue))}
+          ${stat("إيراد الخطط الشهري المكافئ", money(stats.monthly_plan_revenue))}
+        </div>
+        ${card("تنبيهات تحتاج متابعة", table(riskGyms, ["الجيم", "السبب", "التجديد", "الاستخدام"], (gym) => {
+          const quotaPercent = gym.max_members ? Math.round(gym.member_count / gym.max_members * 100) : 100;
+          const reason = gym.renewal_days <= 30 ? "تجديد قريب" : "اقتراب من حد الأعضاء";
+          return `<tr><td>${esc(gym.name)}</td><td>${localeText(reason, language)}</td><td>${formatDate(gym.renewal_date)}</td>
+            <td>${number(gym.member_count)} / ${number(gym.max_members)} (${quotaPercent}%)</td></tr>`;
+        }), "span-12")}
+      </section>
+      <section class="workspace-panel admin-panel" role="tabpanel" data-tab-panel="admin-gyms" hidden>
+        ${card("الجيمات والحصص", `<label class="field admin-search">${localeText("بحث في الجيمات", language)}
+          <input type="search" data-admin-gym-search placeholder="${localeText("بحث سريع...", language)}"></label>${gymTable}`, "span-12")}
+      </section>
+      <section class="workspace-panel admin-panel" role="tabpanel" data-tab-panel="admin-create" hidden>
+        ${card("إنشاء مساحة عمل جديدة", `<p class="muted">${localeText("أكمل إعداد الجيم وحساب المالك وخطة المنصة.", language)}</p>
+          <form id="gym-form" class="guided-form">
+            <fieldset><legend><span>01</span> بيانات الجيم</legend><div class="form-grid">
+              <label class="field">${localeText("اسم الجيم", language)}<input name="name" required></label>
+              <label class="field">${localeText("الحد الأقصى للمتدربين", language)}<input name="max_members" type="number" min="1" value="100" required></label>
+            </div></fieldset>
+            <fieldset><legend><span>02</span> حساب المالك الأول</legend><div class="form-grid">
+              <label class="field">${localeText("اسم صاحب الجيم", language)}<input name="owner_name" required></label>
+              <label class="field">${localeText("اسم المستخدم", language)}<input name="owner_username" required></label>
+              <label class="field">${localeText("كلمة مرور صاحب الجيم", language)}<input name="owner_password" type="password" minlength="8" required></label>
+            </div></fieldset>
+            <fieldset><legend><span>03</span> خطة المنصة</legend><div class="form-grid">
+              <label class="field">${localeText("دورة الفوترة", language)}<select name="billing_cycle"><option value="monthly">${localeText("شهري", language)}</option><option value="annual">${localeText("سنوي", language)}</option></select></label>
+              <label class="field">${localeText("سعر الاشتراك", language)}<input name="subscription_price" type="number" min="0" value="0" step="0.01"></label>
+            </div></fieldset>
+            <button class="button">${localeText("إنشاء الجيم وحساب المالك", language)}</button>
+          </form>`, "span-12")}
+      </section>
+      <dialog class="app-dialog gym-edit-dialog" id="gym-edit-dialog">
+        <button type="button" class="dialog-close" data-close-dialog aria-label="إغلاق">×</button>
+        <span class="eyebrow">${localeText("إدارة المنصة", language)}</span><h2>${localeText("تعديل خطة الجيم", language)}</h2>
+        <form id="gym-edit-form" class="form-grid">
+          <input type="hidden" name="id">
+          <label class="field">${localeText("اسم الجيم", language)}<input name="name" required></label>
+          <label class="field">${localeText("دورة الفوترة", language)}<select name="billing_cycle"><option value="monthly">${localeText("شهري", language)}</option><option value="annual">${localeText("سنوي", language)}</option></select></label>
+          <label class="field">${localeText("تاريخ البداية", language)}<input name="subscription_start" type="date" required></label>
+          <label class="field">${localeText("تاريخ التجديد / الانتهاء", language)}<input name="renewal_date" type="date" required></label>
+          <label class="field">${localeText("سعر الاشتراك", language)}<input name="subscription_price" type="number" min="0" step="0.01" required></label>
+          <label class="field">${localeText("الحد الأقصى للمتدربين", language)}<input name="max_members" type="number" min="1" required></label>
+          <div class="field full actions"><button class="button">${localeText("حفظ التعديلات", language)}</button>
+            <button class="button secondary" type="button" data-close-dialog>${localeText("إلغاء", language)}</button></div>
+        </form>
+      </dialog>
+    </div>`;
+}
+
+function receiptMarkup(receipt) {
+    const isSale = receipt.type === "store";
+    const details = isSale ? receipt.sale : receipt;
+    const lines = isSale ? details.items.map((item) =>
+      `<tr><td>${esc(localized(item, "name"))}</td><td>${number(item.quantity)}</td><td>${money(item.unit_price)}</td><td>${money(item.line_total)}</td></tr>`).join("") :
+      `<tr><td>${esc(details.subscription?.plan_name || localeText("اشتراك", language))}</td><td>1</td><td>${money(details.payment?.amount)}</td><td>${money(details.payment?.amount)}</td></tr>`;
+    const total = isSale ? details.total : details.payment?.amount;
+    const date = isSale && details.created_at ?
+      new Date(details.created_at.replace(" ", "T") + "Z").toLocaleString(language === "ar" ? "ar-EG" : "en-GB") :
+      new Date().toLocaleString(language === "ar" ? "ar-EG" : "en-GB");
+    return `<section class="receipt-paper"><span class="eyebrow">${localeText("ملخص الدفع", language)}</span>
+      <h2>${isSale ? localeText("إيصال بيع المتجر", language) : localeText("إيصال تجديد الاشتراك", language)}</h2>
+      <p>${esc(isSale ? details.member_name || localeText("عميل مباشر", language) : details.member_name || "")}</p>
+      <small>${esc(date)}</small>
+      <div class="table-wrap"><table><thead><tr><th>${localeText("البند", language)}</th><th>${localeText("الكمية", language)}</th>
+        <th>${localeText("السعر", language)}</th><th>${localeText("الإجمالي", language)}</th></tr></thead><tbody>${lines}</tbody></table></div>
+      <div class="receipt-total"><span>${localeText("الإجمالي", language)}</span><strong>${money(total)}</strong></div>
+      <p class="hint">${localeText("طريقة الدفع", language)}: ${localeText(isSale ? details.payment_method : "cash", language)}</p>
+    </section>`;
 }
 
 async function renderDashboard() {
@@ -742,11 +1197,17 @@ async function renderDashboard() {
       <button id="logout" class="button secondary small">${ar.logout}</button></div></header>
     <main class="content"><div class="heading"><div><h1><span>مرحبًا</span><span>${language === "ar" ? "، " : ", "}</span>${esc(currentUser.name)}</h1>
       <p class="muted">لوحة متابعة وإدارة النادي</p></div></div>
-      <div class="grid">${currentUser.role === "member" ? "" : dashboardStats()}${page}</div></main></div>`;
+      <div class="grid">${["member", "owner", "super_admin"].includes(currentUser.role) ? "" : dashboardStats()}${page}</div></main></div>`;
   localize(app);
   bindLanguageButton();
   bindThemeButton();
   bindForms();
+  if (pendingReceipt && document.querySelector("#receipt-dialog")) {
+    const dialog = document.querySelector("#receipt-dialog");
+    document.querySelector("#receipt-content").innerHTML = receiptMarkup(pendingReceipt);
+    dialog.showModal();
+    pendingReceipt = null;
+  }
   if (currentUser.role === "trainer") await showTrainerPlanForm("", "workout");
   if (["owner", "receptionist"].includes(currentUser.role)) {
     await loadComplaints();
@@ -761,6 +1222,17 @@ async function renderDashboard() {
 
 function bindForms() {
   bindWorkspaceTabs();
+  document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => {
+    button.closest("dialog")?.close();
+  }));
+  document.querySelector("[data-print-receipt]")?.addEventListener("click", () => window.print());
+  document.querySelectorAll("[data-sale-receipt]").forEach((button) => button.addEventListener("click", () => {
+    const sale = JSON.parse(button.dataset.saleReceipt);
+    const dialog = document.querySelector("#receipt-dialog");
+    if (!dialog) return;
+    document.querySelector("#receipt-content").innerHTML = receiptMarkup({ type: "store", sale });
+    dialog.showModal();
+  }));
   document.querySelector("#logout")?.addEventListener("click", () => {
     clearInterval(pollTimer);
     stopCamera();
@@ -791,6 +1263,151 @@ function bindForms() {
       results.innerHTML = reportSummary(report);
       localize(results);
     } catch (error) { toast(error.message, true); }
+  });
+  document.querySelector("#report-results")?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-report-print]")) window.print();
+    if (event.target.closest("[data-report-csv]") && currentFinancialReport) {
+      const report = currentFinancialReport;
+      const rows = [
+        ["Period", `${report.period.from} - ${report.period.to}`],
+        ["Membership revenue", report.revenue_breakdown.memberships],
+        ["New memberships", report.revenue_breakdown.new_memberships],
+        ["Renewals", report.revenue_breakdown.renewals],
+        ["Store sales", report.revenue_breakdown.store_sales],
+        ["Staff payroll", report.expense_breakdown.staff_payroll],
+        ["Operating expenses", report.expense_breakdown.operating_expenses],
+        ["Store COGS", report.expense_breakdown.store_cogs],
+        ["Total revenue", report.revenue], ["Total expenses", report.expenses],
+        ["Net profit", report.net_profit], ["Renewal rate (%)", report.renewal_rate]
+      ];
+      const csv = `\uFEFF${rows.map((row) => row.map((field) =>
+        `"${String(field).replaceAll('"', '""')}"`).join(",")).join("\r\n")}`;
+      const objectUrl = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `financial-report-${report.period.from}-${report.period.to}.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+    }
+  });
+  document.querySelector("#store-product-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    for (const field of ["selling_price", "cost_price", "stock_quantity", "low_stock_threshold"]) {
+      data[field] = Number(data[field]);
+    }
+    await submitForm(() => api("/api/store/products", { method: "POST", body: data }));
+  });
+  document.querySelector("#store-cart-lines")?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-remove-cart-line]")) {
+      const lines = document.querySelectorAll("#store-cart-lines [data-cart-line]");
+      if (lines.length > 1) event.target.closest("[data-cart-line]")?.remove();
+    }
+  });
+  document.querySelector("[data-add-cart-line]")?.addEventListener("click", () => {
+    const container = document.querySelector("#store-cart-lines");
+    const original = container?.querySelector("[data-cart-line]");
+    if (!container || !original || !products.length) return;
+    const clone = original.cloneNode(true);
+    clone.querySelector("input[name='quantity']").value = "1";
+    container.append(clone);
+  });
+  document.querySelector("#store-cart-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    const items = [...form.querySelectorAll("[data-cart-line]")].map((line) => ({
+      product_id: line.querySelector("[name='product_id']").value,
+      quantity: Number(line.querySelector("[name='quantity']").value)
+    }));
+    const body = { items, payment_method: data.payment_method };
+    if (data.member_id) body.member_id = data.member_id;
+    try {
+      const { sale } = await api("/api/store/sales", { method: "POST", body });
+      pendingReceipt = { type: "store", sale };
+      toast(localeText("تم تسجيل البيع بنجاح", language));
+      await renderDashboard();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  document.querySelectorAll("[data-store-edit]").forEach((button) => button.addEventListener("click", async () => {
+    const sellingPrice = prompt(localeText("سعر البيع", language), button.dataset.price);
+    if (sellingPrice === null) return;
+    const costPrice = prompt(localeText("سعر التكلفة", language), button.dataset.cost);
+    if (costPrice === null) return;
+    const stock = prompt(localeText("المخزون", language), button.dataset.stock);
+    if (stock === null) return;
+    const threshold = prompt(localeText("حد التنبيه للمخزون", language), button.dataset.threshold);
+    if (threshold === null) return;
+    await submitForm(() => api(`/api/store/products/${encodeURIComponent(button.dataset.storeEdit)}`, {
+      method: "PATCH", body: {
+        selling_price: Number(sellingPrice), cost_price: Number(costPrice),
+        stock_quantity: Number(stock), low_stock_threshold: Number(threshold)
+      }
+    }));
+  }));
+  document.querySelector("#leave-request-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await submitForm(() => api("/api/leaves", {
+      method: "POST", body: Object.fromEntries(new FormData(event.currentTarget))
+    }));
+  });
+  document.querySelectorAll("[data-leave-review]").forEach((button) => button.addEventListener("click", async () => {
+    await submitForm(() => api(`/api/leaves/${encodeURIComponent(button.dataset.leaveReview)}`, {
+      method: "PATCH", body: { status: button.dataset.status }
+    }));
+  }));
+  document.querySelectorAll("[data-save-compensation]").forEach((button) => button.addEventListener("click", async () => {
+    const row = button.closest("tr");
+    const body = {};
+    row.querySelectorAll("[data-compensation-field]").forEach((field) => {
+      body[field.dataset.compensationField] = field.type === "number" ?
+        Number(field.value) : field.value;
+    });
+    await submitForm(() => api(`/api/users/${encodeURIComponent(button.dataset.saveCompensation)}`, {
+      method: "PATCH", body
+    }));
+  }));
+  document.querySelector("#payroll-adjustment-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    data.amount = Number(data.amount);
+    await submitForm(() => api("/api/payroll/adjustments", { method: "POST", body: data }));
+  });
+  document.querySelector("#payroll-month-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const month = new FormData(event.currentTarget).get("month");
+    try {
+      const result = await api(`/api/payroll?month=${encodeURIComponent(month)}`);
+      const output = document.querySelector("#payroll-results");
+      if (output) {
+        output.innerHTML = table(result.payroll, [
+          localeText("الموظف", language), localeText("الراتب الأساسي", language), localeText("العمولات", language),
+          localeText("المكافآت", language), localeText("الخصومات", language), localeText("صافي المستحق", language),
+          localeText("الحالة", language), localeText("إجراء", language)
+        ], (item) => `<tr><td>${esc(item.name)}</td><td>${money(item.base_salary)}</td><td>${money(item.commissions)}</td>
+          <td>${money(item.bonuses)}</td><td>${money(item.deductions)}</td><td>${money(item.net_amount)}</td>
+          <td>${localeText(item.payment_status, language)}</td><td>${item.payment_status === "paid" ? "—" :
+            `<button type="button" class="button small" data-payroll-pay="${esc(item.id)}">${localeText("تسجيل الدفع", language)}</button>`}</td></tr>`);
+        localize(output);
+      }
+    } catch (error) { toast(error.message, true); }
+  });
+  document.querySelector("#payroll-results")?.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-payroll-pay]");
+    if (!button) return;
+    const month = document.querySelector("#payroll-month-form [name='month']")?.value;
+    if (!month) return;
+    await submitForm(() => api(`/api/payroll/${encodeURIComponent(button.dataset.payrollPay)}/pay`, {
+      method: "POST", body: { month }
+    }));
+  });
+  document.querySelector("#expense-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    data.amount = Number(data.amount);
+    await submitForm(() => api("/api/expenses", { method: "POST", body: data }));
   });
   document.querySelector("#member-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -896,9 +1513,6 @@ function bindForms() {
       method: "PATCH", body: data
     }));
   });
-  document.querySelector("#cancel-gym-edit")?.addEventListener("click", () => {
-    document.querySelector("#gym-edit-wrap")?.classList.add("hidden");
-  });
   document.querySelector("#complaint-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     await submitForm(() => api("/api/complaints", {
@@ -927,7 +1541,9 @@ function bindForms() {
         exercise.dataset.workoutDay !== event.currentTarget.value;
     });
   });
-  document.querySelectorAll("[data-renew]").forEach((button) => button.addEventListener("click", () => renewMember(button.dataset.renew)));
+  document.querySelectorAll("[data-renew]").forEach((button) => button.addEventListener("click", () => {
+    renewMember(button.dataset.renew, button.closest("tr")?.cells[0]?.textContent || "");
+  }));
   document.querySelectorAll("[data-member-search], [data-member-filter]").forEach((input) => {
     input.addEventListener(input.matches("[data-member-search]") ? "input" : "change", () => filterMembers(input));
   });
@@ -993,6 +1609,20 @@ function bindForms() {
       await refreshLiveData();
     }
   }));
+  document.querySelectorAll("[data-freeze-member]").forEach((button) => button.addEventListener("click", async () => {
+    const days = prompt(localeText("عدد أيام التجميد", language), "7");
+    if (days === null) return;
+    const reason = prompt(localeText("سبب التجميد", language));
+    if (!reason) return;
+    await submitForm(() => api(`/api/members/${encodeURIComponent(button.dataset.freezeMember)}/freeze`, {
+      method: "POST", body: { days: Number(days), reason }
+    }));
+  }));
+  document.querySelectorAll("[data-unfreeze-member]").forEach((button) => button.addEventListener("click", async () => {
+    await submitForm(() => api(`/api/members/${encodeURIComponent(button.dataset.unfreezeMember)}/unfreeze`, {
+      method: "POST", body: {}
+    }));
+  }));
   document.querySelectorAll("[data-workout]").forEach((button) => button.addEventListener("click", () => {
     if (currentUser.role === "trainer") showTrainerPlanForm(button.dataset.workout);
     else renewMember(button.dataset.workout);
@@ -1020,17 +1650,22 @@ function bindForms() {
     } catch (error) { toast(error.message, true); }
   }));
   document.querySelectorAll("[data-gym-edit]").forEach((button) => button.addEventListener("click", () => {
-    const wrap = document.querySelector("#gym-edit-wrap");
+    const dialog = document.querySelector("#gym-edit-dialog");
     const form = document.querySelector("#gym-edit-form");
-    if (!wrap || !form) return;
+    if (!dialog || !form) return;
     for (const [key, value] of Object.entries({
       id: button.dataset.gymEdit, name: button.dataset.name, billing_cycle: button.dataset.cycle,
       subscription_start: button.dataset.start, renewal_date: button.dataset.renewal,
       subscription_price: button.dataset.price, max_members: button.dataset.quota
     })) form.elements.namedItem(key).value = value;
-    wrap.classList.remove("hidden");
-    wrap.scrollIntoView({ behavior: "smooth", block: "center" });
+    dialog.showModal();
   }));
+  document.querySelector("[data-admin-gym-search]")?.addEventListener("input", (event) => {
+    const query = event.currentTarget.value.trim().toLocaleLowerCase();
+    document.querySelectorAll("[data-gym-row]").forEach((row) => {
+      row.hidden = !row.dataset.gymRow.includes(query);
+    });
+  });
   document.querySelectorAll("[data-staff-status]").forEach((button) => button.addEventListener("click", async () => {
     try {
       await api(`/api/users/${encodeURIComponent(button.dataset.staffStatus)}`, {
@@ -1114,7 +1749,7 @@ async function submitForm(operation) {
   }
 }
 
-async function renewMember(memberId) {
+async function renewMember(memberId, memberName = "") {
   try {
     const plans = (await api("/api/plans")).plans;
     if (!plans.length) return toast("أضف باقة اشتراك أولًا", true);
@@ -1134,9 +1769,12 @@ async function renewMember(memberId) {
     const body = { plan_id: plans[index].id, start_date: startDate };
     if (endDate) body.end_date = endDate;
     if (sessionCount) body.total_sessions = Number(sessionCount);
-    await api(`/api/members/${encodeURIComponent(memberId)}/subscriptions`, {
+    const result = await api(`/api/members/${encodeURIComponent(memberId)}/subscriptions`, {
       method: "POST", body
     });
+    pendingReceipt = {
+      type: "subscription", subscription: result.subscription, payment: result.payment, member_name: memberName
+    };
     toast("تم تجديد الاشتراك بنجاح");
     await renderDashboard();
   } catch (error) { toast(error.message, true); }
@@ -1217,17 +1855,38 @@ async function showTrainerMemberDrawer(memberId) {
   document.querySelector("#trainer-drawer-title").textContent = member.name;
   const workout = workouts.workouts[0];
   const diet = nutrition.nutrition_plans[0];
+  const workoutDays = [...new Set((workout?.exercises || []).map((exercise) => exercise.day_label))];
   content.innerHTML = `
     <div class="drawer-member-summary"><span>${esc(localized(member.subscription, "plan_name") || member.subscription?.plan_name || localeText("بدون اشتراك", language))}</span>
       <span>${sessionSummary(member.subscription)}</span><span>${localeText("الانتهاء:", language)} ${formatDate(member.subscription?.end_date)}</span></div>
     <div class="drawer-plan-summary"><div class="drawer-section-heading"><h3>${localeText("خطة التدريب", language)}</h3>
       ${workout ? `<button type="button" class="button secondary small" data-drawer-edit="workout">${localeText("تعديل التدريب", language)}</button>` : ""}</div>
-      ${workout ? `<article class="drawer-plan-card"><strong>${esc(workout.title)}</strong><p>${workout.exercises.length} ${localeText("تمرين", language)} · ${new Set(workout.exercises.map((item) => item.day_label)).size} ${localeText("أيام تدريب", language)}</p>
-        ${workout.exercises.slice(0, 5).map((item) => `<span class="mini-chip">${esc(localeText(item.day_label, language))} · ${esc(localized(item, "name"))}</span>`).join("")}</article>` :
+      ${workout ? `<article class="drawer-plan-card"><div class="drawer-section-heading"><strong>${esc(workout.title)}</strong>
+        <button type="button" class="button secondary small" data-drawer-clone="workout">${localeText("استنساخ الخطة", language)}</button></div>
+        ${workoutDays.map((day) => `<section class="drawer-plan-day"><h4>${esc(localeText(day, language))}</h4>
+          ${workout.exercises.filter((item) => item.day_label === day).map((item) => `<div class="drawer-plan-exercise">
+            <strong>${esc(localized(item, "name"))}</strong>
+            <p>${number(item.sets)} ${localeText("جولات", language)} × ${esc(item.reps)} · ${number(item.rest_seconds)} ${localeText("ثانية راحة", language)}
+              ${item.target_weight === null ? "" : ` · ${number(item.target_weight)} ${localeText("كغ", language)}`}</p>
+            ${item.notes ? `<p>${esc(item.notes)}</p>` : ""}
+            <div class="drawer-log-list">${(item.completed_logs || []).map((log) =>
+              `<span class="mini-chip">${formatDate(log.session_date)} · ${localeText("الجولة", language)} ${number(log.set_number)} · ${number(log.reps_completed)} ${localeText("تكرار", language)} · ${number(log.weight)} ${localeText("كغ", language)}</span>`
+            ).join("") || `<small class="muted">${localeText("لا توجد جولات مكتملة", language)}</small>`}</div>
+          </div>`).join("")}</section>`).join("")}</article>` :
         `<p class="muted">${localeText("لا توجد خطة تدريب", language)}</p>`}</div>
     <div class="drawer-plan-summary"><div class="drawer-section-heading"><h3>${localeText("خطة التغذية", language)}</h3>
       ${diet ? `<button type="button" class="button secondary small" data-drawer-edit="nutrition">${localeText("تعديل التغذية", language)}</button>` : ""}</div>
-      ${diet ? `<article class="drawer-plan-card"><strong>${esc(diet.title)}</strong><p>${diet.meals.length} ${localeText("وجبات", language)} · ${Math.round(diet.daily_totals.calories)} kcal</p></article>` :
+      ${diet ? `<article class="drawer-plan-card"><div class="drawer-section-heading"><strong>${esc(diet.title)}</strong>
+        <button type="button" class="button secondary small" data-drawer-clone="nutrition">${localeText("استنساخ الخطة", language)}</button></div>
+        <p>${esc(diet.content || "")}</p>
+        ${diet.meals.map((meal) => `<section class="drawer-plan-day"><h4>${esc(localeText(meal.title || meal.meal_type, language))}</h4>
+          ${meal.items.map((item) => `<div class="drawer-plan-exercise"><strong>${esc(localized(item, "food_name"))}</strong>
+            <p>${item.quantity_g === null ? number(item.quantity) : number(item.quantity_g)} ${item.quantity_g === null ? localeText("الحصة", language) : "g"} ·
+              ${number(item.calories_total)} kcal · ${number(item.protein_total)} g ${localeText("البروتين", language)} ·
+              ${number(item.carbs_total)} g ${localeText("الكربوهيدرات", language)} · ${number(item.fats_total)} g ${localeText("الدهون", language)}</p>
+          </div>`).join("")}</section>`).join("")}
+        <h4>${localeText("الأهداف اليومية", language)}</h4>${macroGrid(diet.daily_targets || {})}
+        <h4>${localeText("الإجمالي اليومي", language)}</h4>${macroGrid(diet.daily_totals || {})}</article>` :
         `<p class="muted">${localeText("لا توجد خطة تغذية", language)}</p>`}</div>
     <div class="drawer-actions">
       <button type="button" class="button" data-drawer-new="workout">${localeText("إنشاء تمرين", language)}</button>
@@ -1249,6 +1908,13 @@ async function showTrainerMemberDrawer(memberId) {
   content.querySelectorAll("[data-drawer-new]").forEach((button) => button.addEventListener("click", () => {
     showTrainerPlanForm(memberId, button.dataset.drawerNew, "trainer-drawer-editor")
       .catch((error) => toast(error.message, true));
+  }));
+  content.querySelectorAll("[data-drawer-clone]").forEach((button) => button.addEventListener("click", () => {
+    const kind = button.dataset.drawerClone;
+    const source = kind === "workout" ? workout : diet;
+    showTrainerPlanForm(memberId, kind, "trainer-drawer-editor", {
+      ...source, id: null, title: `${source.title} - ${localeText("نسخة", language)}`
+    }).catch((error) => toast(error.message, true));
   }));
   content.querySelector("#drawer-template-apply")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1272,6 +1938,7 @@ async function showTrainerPlanForm(memberId = "", initialKind = "workout", targe
   const foods = foodResult.foods;
   const target = document.getElementById(targetId);
   if (!target) return;
+  const editingExisting = Boolean(existingPlan?.id);
   const mealTypes = [
     ["breakfast", "الإفطار"], ["lunch", "الغداء"], ["dinner", "العشاء"], ["snack", "وجبة خفيفة"]
   ];
@@ -1365,7 +2032,7 @@ async function showTrainerPlanForm(memberId = "", initialKind = "workout", targe
       <div class="selected-exercises-heading"><h3>${localeText("تمارين خطتك", language)} <span id="selected-exercise-count">0</span></h3></div>
       <div id="selected-workout-exercises" class="selected-exercises">${initialExercises.map((entry) => exerciseRow(entry)).join("") ||
         `<div class="empty">${localeText("أضف تمرينًا من المكتبة للبدء", language)}</div>`}</div>
-      <label class="template-save-toggle"><input name="save_as_template" type="checkbox" ${existingPlan ? "disabled" : ""}>
+      <label class="template-save-toggle"><input name="save_as_template" type="checkbox" ${editingExisting ? "disabled" : ""}>
         ${localeText("حفظ هذه الخطة كقالب قابل لإعادة الاستخدام", language)}</label>
     </section>
     <section class="builder-section nutrition-builder-options" ${initialWorkout ? "hidden" : ""}>
@@ -1390,7 +2057,7 @@ async function showTrainerPlanForm(memberId = "", initialKind = "workout", targe
         ${macroGrid({ calories: 0, protein: 0, carbs: 0, fats: 0 })}
         ${macroProgress({ calories: 0, protein: 0, carbs: 0, fats: 0 }, {})}</div>
     </section>
-    <div class="builder-footer"><button class="button">${existingPlan ? localeText("حفظ التعديلات", language) : localeText("حفظ الخطة", language)}</button>
+    <div class="builder-footer"><button class="button">${editingExisting ? localeText("حفظ التعديلات", language) : localeText("حفظ الخطة", language)}</button>
       <button type="button" class="button secondary" data-cancel-builder>${localeText("إلغاء", language)}</button></div>
   </form>`;
   localize(target);
@@ -1546,7 +2213,7 @@ async function showTrainerPlanForm(memberId = "", initialKind = "workout", targe
           target_carbs: data.target_carbs || null,
           target_fats: data.target_fats || null
         };
-        if (existingPlan) {
+        if (editingExisting) {
           await api(`/api/nutrition/${encodeURIComponent(existingPlan.id)}`, { method: "PATCH", body: payload });
         } else {
           await api(`/api/members/${encodeURIComponent(selectedMemberId)}/nutrition`, { method: "POST", body: payload });
@@ -1566,7 +2233,7 @@ async function showTrainerPlanForm(memberId = "", initialKind = "workout", targe
           return;
         }
         const payload = { title: data.title, notes: data.notes || "", exercises: exerciseRows };
-        if (existingPlan) {
+        if (editingExisting) {
           await api(`/api/workouts/${encodeURIComponent(existingPlan.id)}`, { method: "PATCH", body: payload });
         } else {
           if (form.elements.namedItem("save_as_template").checked) {

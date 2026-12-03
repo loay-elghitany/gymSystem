@@ -1,7 +1,32 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createApp } from '../src/server.js';
+import { createDatabase } from '../src/db.js';
+
+test('database migrations can be rerun without losing tenant store data', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'gym-saas-migration-'));
+  const databasePath = join(directory, 'gym.sqlite');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const first = createDatabase(databasePath);
+  first.prepare(`INSERT INTO store_products
+    (id, gym_id, name_ar, name_en, category, selling_price, cost_price, stock_quantity)
+    VALUES ('migration-product', 'demo-gym', 'منتج', 'Product', 'gear', 20, 10, 4)`).run();
+  first.close();
+  const second = createDatabase(databasePath);
+  const product = second.prepare(`SELECT name_en, stock_quantity FROM store_products
+    WHERE gym_id = ? AND id = ?`).get('demo-gym', 'migration-product');
+  assert.equal(product.name_en, 'Product');
+  assert.equal(product.stock_quantity, 4);
+  assert.ok(second.prepare('PRAGMA table_info(subscriptions)').all()
+    .some((column) => column.name === 'frozen_at'));
+  assert.ok(second.prepare('PRAGMA foreign_key_list(store_sale_items)').all()
+    .some((foreignKey) => foreignKey.table === 'store_products' && foreignKey.from === 'gym_id'));
+  second.close();
+});
 
 async function fixture(t, options = {}) {
   const app = createApp({
@@ -229,6 +254,21 @@ test('suspending a gym blocks its tenant users from protected APIs', async (t) =
   assert.equal(suspension.status, 200);
   const dashboard = await app.request('/api/dashboard', { token: ownerToken });
   assert.equal(dashboard.status, 403);
+});
+
+test('super-admin dashboard reports platform subscription and quota KPIs', async (t) => {
+  const app = await fixture(t);
+  const result = await app.request('/api/dashboard', {
+    token: await app.login('admin', 'Admin123!')
+  });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.stats.gyms, 1);
+  assert.equal(result.data.stats.active_gyms, 1);
+  assert.equal(result.data.stats.suspended_gyms, 0);
+  assert.equal(result.data.stats.members, 1);
+  for (const metric of ['gyms_near_quota', 'total_plan_revenue', 'monthly_plan_revenue']) {
+    assert.equal(typeof result.data.stats[metric], 'number');
+  }
 });
 
 test('trainers manage member plans, members file complaints, and owners see financial reports', async (t) => {
@@ -504,4 +544,172 @@ test('external catalog outages preserve usable local food and exercise catalogs'
 
   const member = await app.login('member', 'Member123!');
   assert.equal((await app.request('/api/exercises', { token: member })).status, 200);
+});
+
+test('trainers can read and update assigned members workout and nutrition plans', async (t) => {
+  const app = await fixture(t);
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const workout = await app.request('/api/members/demo-member/workouts', {
+    method: 'POST', token: trainer,
+    body: {
+      title: 'Strength block',
+      exercises: [{ exercise_id: 'demo-exercise', day_label: 'Day 1', sets: 4, reps: '8', rest_seconds: 90 }]
+    }
+  });
+  const workoutId = workout.data.workout.id;
+  assert.equal((await app.request('/api/members/demo-member/workouts', { token: trainer })).status, 200);
+  const workoutUpdate = await app.request(`/api/workouts/${workoutId}`, {
+    method: 'PATCH', token: trainer, body: { title: 'Updated strength block' }
+  });
+  assert.equal(workoutUpdate.status, 200);
+  assert.equal(workoutUpdate.data.workout.title, 'Updated strength block');
+
+  const nutrition = await app.request('/api/members/demo-member/nutrition', {
+    method: 'POST', token: trainer,
+    body: { title: 'Daily plan', content: 'Balanced meals', target_calories: 2100 }
+  });
+  const nutritionId = nutrition.data.nutrition_plan.id;
+  assert.equal((await app.request('/api/members/demo-member/nutrition', { token: trainer })).status, 200);
+  const nutritionUpdate = await app.request(`/api/nutrition/${nutritionId}`, {
+    method: 'PATCH', token: trainer, body: { title: 'Updated daily plan', target_protein: 140 }
+  });
+  assert.equal(nutritionUpdate.status, 200);
+  assert.equal(nutritionUpdate.data.nutrition_plan.title, 'Updated daily plan');
+  assert.equal(nutritionUpdate.data.nutrition_plan.daily_targets.protein, 140);
+});
+
+test('store checkout decrements stock atomically, rejects shortages, and remains tenant scoped', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  const created = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: {
+      name_ar: 'بروتين', name_en: 'Protein', category: 'supplements',
+      selling_price: 100, cost_price: 60, stock_quantity: 3, low_stock_threshold: 1
+    }
+  });
+  assert.equal(created.status, 201);
+  const productId = created.data.product.id;
+  const sale = await app.request('/api/store/sales', {
+    method: 'POST', token: receptionist,
+    body: { payment_method: 'cash', member_id: 'demo-member', items: [{ product_id: productId, quantity: 2 }] }
+  });
+  assert.equal(sale.status, 201);
+  assert.equal(sale.data.sale.total, 200);
+  assert.equal(app.db.prepare('SELECT stock_quantity FROM store_products WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', productId).stock_quantity, 1);
+  const insufficient = await app.request('/api/store/sales', {
+    method: 'POST', token: receptionist,
+    body: { payment_method: 'card', items: [{ product_id: productId, quantity: 2 }] }
+  });
+  assert.equal(insufficient.status, 409);
+  assert.equal(app.db.prepare('SELECT stock_quantity FROM store_products WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', productId).stock_quantity, 1);
+
+  const admin = await app.login('admin', 'Admin123!');
+  await app.request('/api/admin/gyms', {
+    method: 'POST', token: admin,
+    body: {
+      name: 'Other Gym', owner_name: 'Other Owner', owner_username: 'other-owner',
+      owner_password: 'OtherOwner123!', max_members: 10, billing_cycle: 'monthly', subscription_price: 0
+    }
+  });
+  const otherOwner = await app.login('other-owner', 'OtherOwner123!');
+  assert.deepEqual((await app.request('/api/store/products', { token: otherOwner })).data.products, []);
+  const crossTenantSale = await app.request('/api/store/sales', {
+    method: 'POST', token: otherOwner,
+    body: { payment_method: 'cash', items: [{ product_id: productId, quantity: 1 }] }
+  });
+  assert.equal(crossTenantSale.status, 404);
+});
+
+test('leave approvals, payroll, and financial reports include tenant operating costs', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  const month = new Date().toISOString().slice(0, 7);
+  const monthEnd = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+    .toISOString().slice(0, 10);
+  await app.request('/api/users/demo-reception', {
+    method: 'PATCH', token: owner,
+    body: { base_salary: 1000, commission_rate: 10, pay_cycle: 'monthly' }
+  });
+  const leave = await app.request('/api/leaves', {
+    method: 'POST', token: receptionist,
+    body: {
+      leave_type: 'annual', start_date: `${month}-10`, end_date: `${month}-11`, reason: 'Family event'
+    }
+  });
+  assert.equal(leave.status, 201);
+  const approved = await app.request(`/api/leaves/${leave.data.request.id}`, {
+    method: 'PATCH', token: owner, body: { status: 'approved' }
+  });
+  assert.equal(approved.data.request.status, 'approved');
+
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: {
+      name_ar: 'مشروب', name_en: 'Drink', category: 'drinks',
+      selling_price: 100, cost_price: 60, stock_quantity: 5
+    }
+  });
+  await app.request('/api/store/sales', {
+    method: 'POST', token: receptionist,
+    body: { payment_method: 'instapay_transfer', items: [{ product_id: product.data.product.id, quantity: 1 }] }
+  });
+  await app.request('/api/payroll/adjustments', {
+    method: 'POST', token: owner,
+    body: { staff_id: 'demo-reception', month, adjustment_type: 'bonus', amount: 50, description: 'Performance' }
+  });
+  await app.request('/api/payroll/adjustments', {
+    method: 'POST', token: owner,
+    body: { staff_id: 'demo-reception', month, adjustment_type: 'deduction', amount: 20, description: 'Absence' }
+  });
+  const payroll = await app.request(`/api/payroll?month=${month}`, { token: owner });
+  const receptionistPayroll = payroll.data.payroll.find((row) => row.id === 'demo-reception');
+  assert.equal(receptionistPayroll.net_amount, 1040);
+  assert.equal(receptionistPayroll.payment_status, 'pending');
+  const paid = await app.request('/api/payroll/demo-reception/pay', {
+    method: 'POST', token: owner, body: { month }
+  });
+  assert.equal(paid.data.payroll.payment_status, 'paid');
+
+  await app.request('/api/expenses', {
+    method: 'POST', token: owner,
+    body: { category: 'rent', description: 'Monthly rent', amount: 50, expense_date: `${month}-12` }
+  });
+  const report = await app.request(`/api/reports/financial?from=${month}-01&to=${monthEnd}`, { token: owner });
+  assert.equal(report.status, 200);
+  assert.equal(report.data.revenue, 700);
+  assert.equal(report.data.expense_breakdown.staff_payroll, 1040);
+  assert.equal(report.data.expense_breakdown.operating_expenses, 50);
+  assert.equal(report.data.expense_breakdown.store_cogs, 60);
+  assert.equal(report.data.net_profit, -450);
+});
+
+test('subscription freeze blocks check-in and unfreeze extends expiry by the frozen duration', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const member = await app.login('member', 'Member123!');
+  const before = app.db.prepare('SELECT end_date FROM subscriptions WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', 'demo-subscription').end_date;
+  const frozen = await app.request('/api/members/demo-member/freeze', {
+    method: 'POST', token: owner, body: { days: 7, reason: 'Travel' }
+  });
+  assert.equal(frozen.status, 200);
+  const qrToken = app.db.prepare('SELECT qr_token FROM gyms WHERE id = ?').get('demo-gym').qr_token;
+  const blocked = await app.request('/api/check-in', {
+    method: 'POST', token: member, body: { qr_token: qrToken }
+  });
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.data.reason, /مجمد/);
+  const resumed = await app.request('/api/members/demo-member/unfreeze', { method: 'POST', token: owner });
+  assert.equal(resumed.status, 200);
+  const after = app.db.prepare('SELECT end_date, frozen_at FROM subscriptions WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', 'demo-subscription');
+  const expected = new Date(`${before}T00:00:00Z`);
+  expected.setUTCDate(expected.getUTCDate() + 7);
+  assert.equal(after.end_date, expected.toISOString().slice(0, 10));
+  assert.equal(after.frozen_at, null);
 });

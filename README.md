@@ -13,6 +13,9 @@ SQLite is the persistence layer. The global platform registry is `gyms`; gym-own
 - `exercises`, `exercise_alternatives`, `workout_templates`, `workout_plans`, `workout_exercises`, `workout_logs`: bilingual exercise library, reusable templates, personalized workouts, and completed-set history.
 - `foods`, `nutrition_plans`, `nutrition_meals`, `nutrition_items`: bilingual food catalog, per-100-gram macro data, serving weights, meal plans, alternatives, and daily targets.
 - `complaints`: member feedback and owner/reception follow-up.
+- `store_products`, `store_sales`, `store_sale_items`: bilingual gym inventory, tenant-linked receipts, payment methods, and immutable sale-time cost snapshots.
+- `staff_compensation`, `leave_requests`, `payroll_adjustments`, `payroll_payments`: compensation profiles, reviewed leave history, monthly adjustments, and paid payroll records.
+- `operating_expenses`, `subscription_freezes`: operating-cost ledger entries and freeze/resume history; payroll payments are also recorded as ledger expenses.
 
 Authentication uses bearer tokens. Every protected route applies role checks; gym APIs scope data to the authenticated user's `gym_id`. The super admin can manage gyms and their subscription/quota settings but cannot use gym-scoped routes as a cross-tenant data browser.
 
@@ -21,17 +24,20 @@ Authentication uses bearer tokens. Every protected route applies role checks; gy
 - Authentication: `POST /api/auth/login`, `GET /api/auth/me`
 - Platform admin: `GET/POST /api/admin/gyms`, `PATCH /api/admin/gyms/:id`
 - Dashboard and memberships: `GET /api/dashboard`, `GET/POST /api/plans`, `PATCH /api/plans/:id`, `GET/POST /api/members`, `PATCH /api/members/:id`, `POST /api/members/:id/subscriptions`, `GET /api/renewals`
-- Staff: `GET/POST /api/users`, `PATCH /api/users/:id`
+- Staff: `GET/POST /api/users`, `PATCH /api/users/:id`, `GET/POST /api/leaves`, owner review via `PATCH /api/leaves/:id`
+- Store and POS: `GET/POST /api/store/products`, `PATCH /api/store/products/:id`, `GET/POST /api/store/sales`
+- Payroll and expenses: `GET /api/payroll?month=YYYY-MM`, `POST /api/payroll/adjustments`, `POST /api/payroll/:staffId/pay`, `GET/POST /api/expenses`
+- Subscription freeze: `POST /api/members/:id/freeze`, `POST /api/members/:id/unfreeze`
 - Reception and attendance: `GET /api/reception/qr`, `POST /api/check-in`, `POST /api/reception/manual-check-in`, `GET /api/checkins/recent`, member-only `GET /api/checkins/mine`, `GET /api/occupancy`
 - Training: `GET /api/exercise-catalog?q=...`, `POST /api/exercises/import`, `GET/POST/PATCH /api/exercises`, `GET/POST /api/workout-templates`, `POST /api/workout-templates/:id/apply`, `GET/POST /api/members/:id/workouts`, `PATCH /api/workouts/:id`, `POST /api/workouts/:id/exercises/:exerciseId/log`
 - Nutrition: `GET /api/foods/catalog?q=...`, `POST /api/foods/import`, `GET/POST /api/foods`, `GET/POST /api/members/:id/nutrition`, `PATCH /api/nutrition/:id`
 - Complaints and reporting: `GET/POST /api/complaints`, `PATCH /api/complaints/:id`, `GET /api/reports/financial?from=YYYY-MM-DD&to=YYYY-MM-DD`
 
-Role capabilities are enforced server-side. Super admins manage gym status, billing cycle, subscription fee/dates, and member quota. Owners manage packages, staff, members, complaints, and date-filtered financial/operational reports with peak-hour charts and complaint summaries. Reception can onboard/renew members, filter the member list, view the static QR and recent scan feed, and use manual check-in without bypassing attendance validation. Trainers use a tabbed member workspace, an exercise-picker plan builder, reusable day-based templates, and separate exercise/food library tabs. Three gym-scoped starter workout templates are seeded idempotently for each trainer. Members get a compact occupancy/subscription/QR hero, workout/nutrition/support tabs, a camera dialog, persistent set-rest timer, and their own tenant-scoped attendance history.
+Role capabilities are enforced server-side. Super admins manage gym status, billing cycle, subscription fee/dates, and member quota in a tabbed platform workspace with quota/renewal alerts; its monthly-equivalent plan value is the sum of monthly fees plus annual fees divided by 12. Owners manage packages, members, staff compensation, leave approvals, monthly payroll, operating expenses, the store, and date-filtered financial reports with revenue/expense breakdowns, renewal rate, expiring members, CSV export, and print support in focused tabs. Reception can onboard/renew/freeze members, filter the member list, manage inventory and POS checkout, view the static QR and recent scan feed, and use manual check-in without bypassing attendance validation. Trainers can view and edit assigned members' workout/nutrition plans and completed logs, clone plans, and submit leave requests in their tabbed workspace. Store checkout locks inventory in a SQLite transaction and rejects insufficient stock; store revenue is reported separately from membership payments. Three gym-scoped starter workout templates are seeded idempotently for each trainer. Members get a compact occupancy/subscription/QR hero, workout/nutrition/support tabs, a camera dialog, persistent set-rest timer, and their own tenant-scoped attendance history.
 
 ## QR check-in and occupancy rules
 
-Each gym has a persistent QR URL containing a high-entropy token. A logged-in member submits its token; the API verifies tenant match, active gym/member, an active and in-date membership, and available total-session or weekly allowance. Successful check-in runs in a database transaction, decrements session-based packages exactly once, records attendance, and creates a reception-feed approval containing membership details. Rejections are also recorded for reception visibility. A successful repeat scan within 30 minutes is rejected. Occupancy is the count of successful check-ins in the previous 90 minutes, scoped to the current gym; no scheduled cleanup task is required. Reception's manual check-in calls the same validation path and does not override limits.
+Each gym has a persistent QR URL containing a high-entropy token. A logged-in member submits its token; the API verifies tenant match, active gym/member, an active and in-date membership, and available total-session or weekly allowance. A frozen subscription blocks check-ins until resumed; resuming extends its end date by the recorded freeze duration. Successful check-in runs in a database transaction, decrements session-based packages exactly once, records attendance, and creates a reception-feed approval containing membership details. Rejections are also recorded for reception visibility. A successful repeat scan within 30 minutes is rejected. Occupancy is the count of successful check-ins in the previous 90 minutes, scoped to the current gym; no scheduled cleanup task is required. Reception's manual check-in calls the same validation path and does not override limits.
 
 ## Exercise and nutrition catalogs
 
@@ -43,7 +49,7 @@ Meal portions can be entered in grams or servings and the client previews calori
 
 ## Localization and UI
 
-`public/locales.js` contains the Arabic/English UI message catalogs; the language toggle updates `lang` and `dir` (`ar`/`rtl`, `en`/`ltr`) and re-renders role views. Theme preference is stored in the browser. Seeded exercise and food labels include Arabic and English names; user-entered names remain as authored.
+Unauthenticated visitors see a bilingual public landing page with feature and plan summaries; sign-in opens in a focused modal, while gym provisioning remains a platform-admin action. `public/locales.js` contains the Arabic/English UI message catalogs; the language toggle updates `lang` and `dir` (`ar`/`rtl`, `en`/`ltr`) and re-renders role views. Theme preference is stored in the browser. Seeded exercise and food labels include Arabic and English names; user-entered names remain as authored.
 
 Member camera scanning uses the bundled `html5-qrcode` package with the rear-facing camera preference. Camera access requires browser permission and HTTPS outside localhost. The interface provides a manual QR URL/token fallback when the library/camera is unavailable or permission is denied.
 

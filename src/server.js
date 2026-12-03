@@ -68,6 +68,12 @@ function positiveInteger(value, label) {
   return number;
 }
 
+function nonnegativeInteger(value, label) {
+  const number = positiveNumber(value, label, true);
+  if (!Number.isInteger(number)) fail(400, `يجب أن تكون قيمة ${label} عددًا صحيحًا`);
+  return number;
+}
+
 function nutritionValue(food, nutrientId) {
   const nutrient = food.foodNutrients?.find((item) =>
     Number(item.nutrientId ?? item.nutrient?.id) === nutrientId);
@@ -277,6 +283,7 @@ function recordCheckIn(db, gymId, member, memberName) {
     if (member.gym_status !== 'active') return reject('الجيم متوقف حاليًا');
     if (member.user_status && member.user_status !== 'active') return reject('حساب المتدرب غير نشط');
     const subscription = latestSubscription(db, gymId, member.id);
+    if (subscription?.frozen_at) return reject('الاشتراك مجمد حاليًا');
     if (!subscription || subscription.status !== 'active' ||
         subscription.start_date > day || subscription.end_date < day) {
       return reject('الاشتراك منتهي أو غير نشط');
@@ -607,6 +614,46 @@ export function createApp(options = {}) {
     return user;
   }
 
+  function payrollSummary(gymId, month) {
+    const start = `${month}-01`;
+    const end = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+      .toISOString().slice(0, 10);
+    const staff = db.prepare(`SELECT u.id, u.name, u.role,
+        COALESCE(c.base_salary, 0) AS base_salary,
+        COALESCE(c.commission_rate, 0) AS commission_rate,
+        COALESCE(c.pay_cycle, 'monthly') AS pay_cycle,
+        COALESCE(c.bonus_rules, '') AS bonus_rules
+      FROM users u LEFT JOIN staff_compensation c ON c.gym_id = u.gym_id AND c.staff_id = u.id
+      WHERE u.gym_id = ? AND u.role IN ('receptionist', 'trainer') AND u.status = 'active'
+      ORDER BY u.name`).all(gymId);
+    return staff.map((item) => {
+      const storeSales = db.prepare(`SELECT COALESCE(SUM(total), 0) AS total FROM store_sales
+        WHERE gym_id = ? AND created_by = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?`)
+        .get(gymId, item.id, start, end).total;
+      const adjustments = db.prepare(`SELECT adjustment_type, SUM(amount) AS total
+        FROM payroll_adjustments WHERE gym_id = ? AND staff_id = ? AND payroll_month = ?
+        GROUP BY adjustment_type`).all(gymId, item.id, month);
+      const amountFor = (type) => adjustments.find((row) => row.adjustment_type === type)?.total || 0;
+      const commissions = storeSales * item.commission_rate / 100 + amountFor('commission');
+      const bonuses = amountFor('bonus');
+      const deductions = amountFor('deduction');
+      const payment = db.prepare(`SELECT id, net_amount, paid_at FROM payroll_payments
+        WHERE gym_id = ? AND staff_id = ? AND payroll_month = ?`).get(gymId, item.id, month);
+      return {
+        ...item, commissions, bonuses, deductions,
+        net_amount: item.base_salary + commissions + bonuses - deductions,
+        payment_status: payment ? 'paid' : 'pending',
+        payment
+      };
+    });
+  }
+
+  function validPayrollMonth(month) {
+    return typeof month === 'string' && /^\d{4}-\d{2}$/.test(month) &&
+      Number(month.slice(5, 7)) >= 1 && Number(month.slice(5, 7)) <= 12 &&
+      validDate(`${month}-01`);
+  }
+
   async function handleApi(request, response, url) {
     const method = request.method;
     const pathname = url.pathname;
@@ -746,8 +793,11 @@ export function createApp(options = {}) {
 
     if (method === 'GET' && pathname === '/api/users') {
       requireRole(user, ['owner']);
-      const users = db.prepare(`SELECT id, gym_id, username, name, role, status, created_at FROM users
-        WHERE gym_id = ? AND role IN ('owner', 'receptionist', 'trainer') ORDER BY created_at`)
+      const users = db.prepare(`SELECT u.id, u.gym_id, u.username, u.name, u.role, u.status, u.created_at,
+          COALESCE(c.base_salary, 0) AS base_salary, COALESCE(c.commission_rate, 0) AS commission_rate,
+          COALESCE(c.pay_cycle, 'monthly') AS pay_cycle, COALESCE(c.bonus_rules, '') AS bonus_rules
+        FROM users u LEFT JOIN staff_compensation c ON c.gym_id = u.gym_id AND c.staff_id = u.id
+        WHERE u.gym_id = ? AND u.role IN ('owner', 'receptionist', 'trainer') ORDER BY u.created_at`)
         .all(user.gym_id);
       return sendJson(response, 200, { users });
     }
@@ -759,10 +809,24 @@ export function createApp(options = {}) {
       if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
       const userId = id();
       try {
-        db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
-          VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(userId, user.gym_id, username, hashPassword(password),
-            requiredText(body.name, 'الاسم'), role);
+        const hasCompensation = ['base_salary', 'commission_rate', 'pay_cycle', 'bonus_rules']
+          .some((key) => body[key] !== undefined);
+        const payCycle = body.pay_cycle || 'monthly';
+        const salary = positiveNumber(body.base_salary ?? 0, 'الراتب الأساسي', true);
+        const commissionRate = positiveNumber(body.commission_rate ?? 0, 'نسبة العمولة', true);
+        if (!['monthly', 'biweekly', 'weekly'].includes(payCycle) || commissionRate > 100) {
+          fail(400, 'بيانات التعويض أو دورة الدفع غير صحيحة');
+        }
+        runTransaction(db, () => {
+          db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+            VALUES (?, ?, ?, ?, ?, ?)`)
+            .run(userId, user.gym_id, username, hashPassword(password),
+              requiredText(body.name, 'الاسم'), role);
+          if (hasCompensation) db.prepare(`INSERT INTO staff_compensation
+            (gym_id, staff_id, base_salary, commission_rate, pay_cycle, bonus_rules)
+            VALUES (?, ?, ?, ?, ?, ?)`).run(user.gym_id, userId, salary, commissionRate,
+            payCycle, typeof body.bonus_rules === 'string' ? body.bonus_rules.slice(0, 1000) : '');
+        });
       } catch (error) {
         if (String(error.message).includes('UNIQUE')) fail(409, 'اسم المستخدم مستخدم بالفعل');
         throw error;
@@ -787,8 +851,39 @@ export function createApp(options = {}) {
         if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
         passwordHash = hashPassword(password);
       }
-      db.prepare('UPDATE users SET name = ?, status = ?, password_hash = ? WHERE gym_id = ? AND id = ?')
-        .run(name, status, passwordHash, user.gym_id, staffId);
+      const updatesCompensation = ['base_salary', 'commission_rate', 'pay_cycle', 'bonus_rules']
+        .some((key) => body[key] !== undefined);
+      let compensation;
+      if (updatesCompensation) {
+        const current = db.prepare('SELECT * FROM staff_compensation WHERE gym_id = ? AND staff_id = ?')
+          .get(user.gym_id, staffId);
+        const payCycle = body.pay_cycle ?? current?.pay_cycle ?? 'monthly';
+        const commissionRate = body.commission_rate === undefined ?
+          current?.commission_rate ?? 0 : positiveNumber(body.commission_rate, 'نسبة العمولة', true);
+        const salary = body.base_salary === undefined ? current?.base_salary ?? 0 :
+          positiveNumber(body.base_salary, 'الراتب الأساسي', true);
+        const bonusRules = body.bonus_rules === undefined ? current?.bonus_rules ?? '' :
+          typeof body.bonus_rules === 'string' ? body.bonus_rules.slice(0, 1000) :
+            fail(400, 'قواعد المكافآت غير صحيحة');
+        if (!['monthly', 'biweekly', 'weekly'].includes(payCycle) || commissionRate > 100) {
+          fail(400, 'بيانات التعويض أو دورة الدفع غير صحيحة');
+        }
+        compensation = { salary, commissionRate, payCycle, bonusRules };
+      }
+      runTransaction(db, () => {
+        db.prepare('UPDATE users SET name = ?, status = ?, password_hash = ? WHERE gym_id = ? AND id = ?')
+          .run(name, status, passwordHash, user.gym_id, staffId);
+        if (compensation) {
+        db.prepare(`INSERT INTO staff_compensation
+          (gym_id, staff_id, base_salary, commission_rate, pay_cycle, bonus_rules)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT (gym_id, staff_id) DO UPDATE SET base_salary = excluded.base_salary,
+            commission_rate = excluded.commission_rate, pay_cycle = excluded.pay_cycle,
+            bonus_rules = excluded.bonus_rules`)
+          .run(user.gym_id, staffId, compensation.salary, compensation.commissionRate,
+            compensation.payCycle, compensation.bonusRules);
+        }
+      });
       return sendJson(response, 200, {
         user: userView(db.prepare('SELECT * FROM users WHERE gym_id = ? AND id = ?').get(user.gym_id, staffId))
       });
@@ -890,6 +985,7 @@ export function createApp(options = {}) {
       if (!validDate(end) || end < start) fail(400, 'تاريخ انتهاء الاشتراك غير صحيح');
       const sessions = body.total_sessions === undefined ? plan.total_sessions :
         body.total_sessions === null ? null : positiveInteger(body.total_sessions, 'عدد الحصص');
+      const paymentAmount = positiveNumber(body.amount ?? plan.price, 'المبلغ', true);
       const subId = id();
       runTransaction(db, () => {
         const sessionsPerWeek = body.total_sessions === undefined ? plan.sessions_per_week : null;
@@ -900,9 +996,65 @@ export function createApp(options = {}) {
         db.prepare(`INSERT INTO payments (id, gym_id, member_id, subscription_id, amount)
           VALUES (?, ?, ?, ?, ?)`)
           .run(id(), user.gym_id, memberId, subId,
-            positiveNumber(body.amount ?? plan.price, 'المبلغ', true));
+            paymentAmount);
       });
-      return sendJson(response, 201, { subscription: latestSubscription(db, user.gym_id, memberId) });
+      return sendJson(response, 201, {
+        subscription: latestSubscription(db, user.gym_id, memberId),
+        payment: { amount: paymentAmount }
+      });
+    }
+
+    const memberFreeze = pathname.match(/^\/api\/members\/([^/]+)\/freeze$/);
+    if (method === 'POST' && memberFreeze) {
+      requireRole(user, ['owner', 'receptionist']);
+      const memberId = decodeURIComponent(memberFreeze[1]);
+      scopedMember(db, user, memberId, ['owner', 'receptionist']);
+      const subscription = latestSubscription(db, user.gym_id, memberId);
+      const today = new Date().toISOString().slice(0, 10);
+      if (!subscription || subscription.status !== 'active' ||
+          subscription.start_date > today || subscription.end_date < today) {
+        fail(409, 'لا يوجد اشتراك نشط لتجميده');
+      }
+      if (subscription.frozen_at) fail(409, 'الاشتراك مجمد بالفعل');
+      const days = positiveInteger(body.days, 'عدد أيام التجميد');
+      const reason = requiredText(body.reason, 'سبب التجميد', 1000);
+      const frozenAt = new Date().toISOString();
+      const frozenUntil = addDays(today, days);
+      const freezeId = id();
+      runTransaction(db, () => {
+        db.prepare(`UPDATE subscriptions SET frozen_at = ?, frozen_until = ?, freeze_days = ?,
+          freeze_reason = ? WHERE gym_id = ? AND id = ?`)
+          .run(frozenAt, frozenUntil, days, reason, user.gym_id, subscription.id);
+        db.prepare(`INSERT INTO subscription_freezes
+          (id, gym_id, subscription_id, freeze_days, reason, frozen_at)
+          VALUES (?, ?, ?, ?, ?, ?)`).run(freezeId, user.gym_id, subscription.id, days, reason, frozenAt);
+      });
+      return sendJson(response, 200, {
+        subscription: db.prepare('SELECT * FROM subscriptions WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, subscription.id)
+      });
+    }
+
+    const memberUnfreeze = pathname.match(/^\/api\/members\/([^/]+)\/unfreeze$/);
+    if (method === 'POST' && memberUnfreeze) {
+      requireRole(user, ['owner', 'receptionist']);
+      const memberId = decodeURIComponent(memberUnfreeze[1]);
+      scopedMember(db, user, memberId, ['owner', 'receptionist']);
+      const subscription = latestSubscription(db, user.gym_id, memberId);
+      if (!subscription?.frozen_at || !subscription.freeze_days) fail(409, 'الاشتراك غير مجمد');
+      const extendedEndDate = addDays(subscription.end_date, subscription.freeze_days);
+      runTransaction(db, () => {
+        db.prepare(`UPDATE subscriptions SET end_date = ?, frozen_at = NULL, frozen_until = NULL,
+          freeze_days = NULL, freeze_reason = '' WHERE gym_id = ? AND id = ?`)
+          .run(extendedEndDate, user.gym_id, subscription.id);
+        db.prepare(`UPDATE subscription_freezes SET resumed_at = datetime('now')
+          WHERE gym_id = ? AND subscription_id = ? AND resumed_at IS NULL`)
+          .run(user.gym_id, subscription.id);
+      });
+      return sendJson(response, 200, {
+        subscription: db.prepare('SELECT * FROM subscriptions WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, subscription.id)
+      });
     }
 
     if (method === 'GET' && pathname === '/api/renewals') {
@@ -1312,7 +1464,10 @@ export function createApp(options = {}) {
                   .all(user.gym_id, entry.exercise_id),
                 logs: db.prepare(`SELECT set_number, reps_completed, weight, completed_at FROM workout_logs
                   WHERE gym_id = ? AND member_id = ? AND workout_exercise_id = ? AND session_date = date('now')
-                  ORDER BY set_number`).all(user.gym_id, member.id, entry.id)
+                  ORDER BY set_number`).all(user.gym_id, member.id, entry.id),
+                completed_logs: db.prepare(`SELECT session_date, set_number, reps_completed, weight, completed_at
+                  FROM workout_logs WHERE gym_id = ? AND member_id = ? AND workout_exercise_id = ?
+                  ORDER BY session_date DESC, set_number`).all(user.gym_id, member.id, entry.id)
               }))
         }));
       return sendJson(response, 200, { workouts: plans });
@@ -1339,12 +1494,19 @@ export function createApp(options = {}) {
     }
     const workoutEdit = pathname.match(/^\/api\/workouts\/([^/]+)$/);
     if (method === 'PATCH' && workoutEdit) {
-      requireRole(user, ['owner', 'trainer']);
+      requireRole(user, ['owner', 'trainer', 'member']);
       const workoutId = decodeURIComponent(workoutEdit[1]);
       const workout = db.prepare('SELECT * FROM workout_plans WHERE gym_id = ? AND id = ?')
         .get(user.gym_id, workoutId);
       if (!workout) fail(404, 'خطة التدريب غير موجودة');
-      if (user.role === 'trainer' && workout.trainer_id !== user.id) fail(404, 'خطة التدريب غير موجودة');
+      if (user.role === 'trainer') {
+        const member = db.prepare('SELECT assigned_trainer_id FROM members WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, workout.member_id);
+        if (member?.assigned_trainer_id !== user.id) fail(404, 'خطة التدريب غير موجودة');
+      }
+      if (user.role === 'member' && memberForUser(db, user).id !== workout.member_id) {
+        fail(404, 'خطة التدريب غير موجودة');
+      }
       const title = body.title === undefined ? workout.title : requiredText(body.title, 'عنوان الخطة');
       const notes = body.notes === undefined ? workout.notes :
         (typeof body.notes === 'string' ? body.notes.slice(0, 5000) : fail(400, 'الملاحظات غير صحيحة'));
@@ -1424,12 +1586,19 @@ export function createApp(options = {}) {
     }
     const nutritionEdit = pathname.match(/^\/api\/nutrition\/([^/]+)$/);
     if (method === 'PATCH' && nutritionEdit) {
-      requireRole(user, ['owner', 'trainer']);
+      requireRole(user, ['owner', 'trainer', 'member']);
       const planId = decodeURIComponent(nutritionEdit[1]);
       const plan = db.prepare('SELECT * FROM nutrition_plans WHERE gym_id = ? AND id = ?')
         .get(user.gym_id, planId);
       if (!plan) fail(404, 'الخطة الغذائية غير موجودة');
-      if (user.role === 'trainer' && plan.trainer_id !== user.id) fail(404, 'الخطة الغذائية غير موجودة');
+      if (user.role === 'trainer') {
+        const member = db.prepare('SELECT assigned_trainer_id FROM members WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, plan.member_id);
+        if (member?.assigned_trainer_id !== user.id) fail(404, 'الخطة الغذائية غير موجودة');
+      }
+      if (user.role === 'member' && memberForUser(db, user).id !== plan.member_id) {
+        fail(404, 'الخطة الغذائية غير موجودة');
+      }
       const title = body.title === undefined ? plan.title : requiredText(body.title, 'عنوان الخطة الغذائية');
       const content = body.content === undefined ? plan.content :
         typeof body.content === 'string' ? body.content.slice(0, 10000) : fail(400, 'محتوى الخطة غير صحيح');
@@ -1456,6 +1625,256 @@ export function createApp(options = {}) {
       const updatedPlan = db.prepare('SELECT * FROM nutrition_plans WHERE gym_id = ? AND id = ?')
         .get(user.gym_id, planId);
       return sendJson(response, 200, { nutrition_plan: nutritionPlanView(db, user.gym_id, updatedPlan) });
+    }
+
+    if (method === 'GET' && pathname === '/api/store/products') {
+      requireRole(user, ['owner', 'receptionist']);
+      const products = db.prepare(`SELECT * FROM store_products
+        WHERE gym_id = ? ORDER BY category, name_en`).all(user.gym_id);
+      return sendJson(response, 200, { products });
+    }
+    if (method === 'POST' && pathname === '/api/store/products') {
+      requireRole(user, ['owner', 'receptionist']);
+      const productId = id();
+      db.prepare(`INSERT INTO store_products
+        (id, gym_id, name_ar, name_en, category, selling_price, cost_price, stock_quantity, low_stock_threshold)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(productId, user.gym_id, requiredText(body.name_ar, 'الاسم العربي', 200),
+          requiredText(body.name_en, 'الاسم الإنجليزي', 200), requiredText(body.category, 'التصنيف', 100),
+          positiveNumber(body.selling_price, 'سعر البيع', true),
+          positiveNumber(body.cost_price, 'سعر التكلفة', true),
+          nonnegativeInteger(body.stock_quantity ?? 0, 'المخزون'),
+          nonnegativeInteger(body.low_stock_threshold ?? 5, 'حد التنبيه'));
+      return sendJson(response, 201, {
+        product: db.prepare('SELECT * FROM store_products WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, productId)
+      });
+    }
+    const storeProductEdit = pathname.match(/^\/api\/store\/products\/([^/]+)$/);
+    if (method === 'PATCH' && storeProductEdit) {
+      requireRole(user, ['owner', 'receptionist']);
+      const productId = decodeURIComponent(storeProductEdit[1]);
+      const product = db.prepare('SELECT * FROM store_products WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, productId);
+      if (!product) fail(404, 'المنتج غير موجود');
+      const nameAr = body.name_ar === undefined ? product.name_ar : requiredText(body.name_ar, 'الاسم العربي', 200);
+      const nameEn = body.name_en === undefined ? product.name_en : requiredText(body.name_en, 'الاسم الإنجليزي', 200);
+      const category = body.category === undefined ? product.category : requiredText(body.category, 'التصنيف', 100);
+      const sellingPrice = body.selling_price === undefined ? product.selling_price :
+        positiveNumber(body.selling_price, 'سعر البيع', true);
+      const costPrice = body.cost_price === undefined ? product.cost_price :
+        positiveNumber(body.cost_price, 'سعر التكلفة', true);
+      const stock = body.stock_quantity === undefined ? product.stock_quantity :
+        nonnegativeInteger(body.stock_quantity, 'المخزون');
+      const threshold = body.low_stock_threshold === undefined ? product.low_stock_threshold :
+        nonnegativeInteger(body.low_stock_threshold, 'حد التنبيه');
+      db.prepare(`UPDATE store_products SET name_ar = ?, name_en = ?, category = ?, selling_price = ?,
+        cost_price = ?, stock_quantity = ?, low_stock_threshold = ?, updated_at = datetime('now')
+        WHERE gym_id = ? AND id = ?`)
+        .run(nameAr, nameEn, category, sellingPrice, costPrice, stock, threshold, user.gym_id, productId);
+      return sendJson(response, 200, {
+        product: db.prepare('SELECT * FROM store_products WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, productId)
+      });
+    }
+    if (method === 'GET' && pathname === '/api/store/sales') {
+      requireRole(user, ['owner', 'receptionist']);
+      const sales = db.prepare(`SELECT s.*, u.name AS cashier_name, m.id AS linked_member_id,
+          mu.name AS member_name
+        FROM store_sales s JOIN users u ON u.gym_id = s.gym_id AND u.id = s.created_by
+        LEFT JOIN members m ON m.gym_id = s.gym_id AND m.id = s.member_id
+        LEFT JOIN users mu ON mu.gym_id = m.gym_id AND mu.id = m.user_id
+        WHERE s.gym_id = ? ORDER BY s.created_at DESC LIMIT 50`).all(user.gym_id)
+        .map((sale) => ({
+          ...sale,
+          items: db.prepare(`SELECT i.*, p.name_ar, p.name_en FROM store_sale_items i
+            JOIN store_products p ON p.gym_id = i.gym_id AND p.id = i.product_id
+            WHERE i.gym_id = ? AND i.sale_id = ?`).all(user.gym_id, sale.id)
+        }));
+      const topItems = db.prepare(`SELECT p.id, p.name_ar, p.name_en, SUM(i.quantity) AS quantity_sold,
+          SUM(i.line_total) AS revenue
+        FROM store_sale_items i JOIN store_products p
+          ON p.gym_id = i.gym_id AND p.id = i.product_id
+        WHERE i.gym_id = ? GROUP BY p.id ORDER BY quantity_sold DESC, revenue DESC LIMIT 5`)
+        .all(user.gym_id);
+      return sendJson(response, 200, { sales, top_items: topItems });
+    }
+    if (method === 'POST' && pathname === '/api/store/sales') {
+      requireRole(user, ['owner', 'receptionist']);
+      if (!Array.isArray(body.items) || body.items.length === 0) fail(400, 'أضف منتجًا واحدًا على الأقل');
+      if (!['cash', 'instapay_transfer', 'card'].includes(body.payment_method)) {
+        fail(400, 'طريقة الدفع غير صحيحة');
+      }
+      const memberId = body.member_id ? requiredText(body.member_id, 'معرّف المتدرب') : null;
+      if (memberId && !db.prepare('SELECT 1 FROM members WHERE gym_id = ? AND id = ?').get(user.gym_id, memberId)) {
+        fail(404, 'المتدرب غير موجود');
+      }
+      const requestedItems = new Map();
+      for (const item of body.items) {
+        const productId = requiredText(item.product_id, 'معرّف المنتج');
+        const quantity = positiveInteger(item.quantity, 'الكمية');
+        requestedItems.set(productId, (requestedItems.get(productId) || 0) + quantity);
+      }
+      const saleId = id();
+      const sale = runTransaction(db, () => {
+        const lines = [...requestedItems].map(([productId, quantity]) => {
+          const product = db.prepare('SELECT * FROM store_products WHERE gym_id = ? AND id = ?')
+            .get(user.gym_id, productId);
+          if (!product) fail(404, 'المنتج غير موجود');
+          if (product.stock_quantity < quantity) fail(409, 'المخزون غير كافٍ للمنتج المحدد');
+          return { product, quantity, lineTotal: product.selling_price * quantity };
+        });
+        const total = lines.reduce((sum, line) => sum + line.lineTotal, 0);
+        db.prepare(`INSERT INTO store_sales (id, gym_id, member_id, created_by, payment_method, total)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(saleId, user.gym_id, memberId, user.id, body.payment_method, total);
+        const decrementStock = db.prepare(`UPDATE store_products SET stock_quantity = stock_quantity - ?,
+          updated_at = datetime('now') WHERE gym_id = ? AND id = ? AND stock_quantity >= ?`);
+        const insertLine = db.prepare(`INSERT INTO store_sale_items
+          (id, gym_id, sale_id, product_id, quantity, unit_price, unit_cost, line_total)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+        for (const { product, quantity, lineTotal } of lines) {
+          const updated = decrementStock.run(quantity, user.gym_id, product.id, quantity);
+          if (updated.changes !== 1) fail(409, 'المخزون غير كافٍ للمنتج المحدد');
+          insertLine.run(id(), user.gym_id, saleId, product.id, quantity,
+            product.selling_price, product.cost_price, lineTotal);
+        }
+        return { id: saleId, total, payment_method: body.payment_method };
+      });
+      sale.items = db.prepare(`SELECT i.quantity, i.unit_price, i.line_total, p.name_ar, p.name_en
+        FROM store_sale_items i JOIN store_products p ON p.gym_id = i.gym_id AND p.id = i.product_id
+        WHERE i.gym_id = ? AND i.sale_id = ?`).all(user.gym_id, sale.id);
+      Object.assign(sale, db.prepare(`SELECT s.created_at, u.name AS cashier_name, mu.name AS member_name
+        FROM store_sales s JOIN users u ON u.gym_id = s.gym_id AND u.id = s.created_by
+        LEFT JOIN members m ON m.gym_id = s.gym_id AND m.id = s.member_id
+        LEFT JOIN users mu ON mu.gym_id = m.gym_id AND mu.id = m.user_id
+        WHERE s.gym_id = ? AND s.id = ?`).get(user.gym_id, sale.id));
+      return sendJson(response, 201, { sale });
+    }
+
+    if (method === 'GET' && pathname === '/api/leaves') {
+      requireRole(user, ['owner', 'trainer', 'receptionist']);
+      const ownerView = user.role === 'owner';
+      const requests = db.prepare(`SELECT l.*, u.name AS staff_name, u.role AS staff_role
+        FROM leave_requests l JOIN users u ON u.gym_id = l.gym_id AND u.id = l.staff_id
+        WHERE l.gym_id = ? ${ownerView ? '' : 'AND l.staff_id = ?'}
+        ORDER BY l.created_at DESC`)
+        .all(...(ownerView ? [user.gym_id] : [user.gym_id, user.id]));
+      const balances = ownerView ? db.prepare(`SELECT staff_id, leave_type,
+          SUM(CAST(julianday(end_date) - julianday(start_date) AS INTEGER) + 1) AS days
+        FROM leave_requests WHERE gym_id = ? AND status = 'approved'
+        GROUP BY staff_id, leave_type`).all(user.gym_id) : [];
+      return sendJson(response, 200, { requests, balances });
+    }
+    if (method === 'POST' && pathname === '/api/leaves') {
+      requireRole(user, ['trainer', 'receptionist']);
+      const leaveType = body.leave_type;
+      if (!['annual', 'sick', 'casual'].includes(leaveType)) fail(400, 'نوع الإجازة غير صحيح');
+      if (!validDate(body.start_date) || !validDate(body.end_date) || body.end_date < body.start_date) {
+        fail(400, 'تاريخ الإجازة غير صحيح');
+      }
+      const requestId = id();
+      db.prepare(`INSERT INTO leave_requests
+        (id, gym_id, staff_id, leave_type, start_date, end_date, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(requestId, user.gym_id, user.id, leaveType, body.start_date, body.end_date,
+          requiredText(body.reason, 'سبب الإجازة', 2000));
+      return sendJson(response, 201, {
+        request: db.prepare('SELECT * FROM leave_requests WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, requestId)
+      });
+    }
+    const leaveReview = pathname.match(/^\/api\/leaves\/([^/]+)$/);
+    if (method === 'PATCH' && leaveReview) {
+      requireRole(user, ['owner']);
+      const requestId = decodeURIComponent(leaveReview[1]);
+      const requestRow = db.prepare('SELECT * FROM leave_requests WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, requestId);
+      if (!requestRow) fail(404, 'طلب الإجازة غير موجود');
+      if (!['approved', 'rejected'].includes(body.status)) fail(400, 'قرار الإجازة غير صحيح');
+      if (requestRow.status !== 'pending') fail(409, 'تمت مراجعة طلب الإجازة بالفعل');
+      db.prepare(`UPDATE leave_requests SET status = ?, reviewed_by = ?, reviewed_at = datetime('now')
+        WHERE gym_id = ? AND id = ?`)
+        .run(body.status, user.id, user.gym_id, requestId);
+      return sendJson(response, 200, {
+        request: db.prepare('SELECT * FROM leave_requests WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, requestId)
+      });
+    }
+    if (method === 'GET' && pathname === '/api/payroll') {
+      requireRole(user, ['owner']);
+      const month = url.searchParams.get('month') || new Date().toISOString().slice(0, 7);
+      if (!validPayrollMonth(month)) fail(400, 'شهر الرواتب غير صحيح');
+      return sendJson(response, 200, { month, payroll: payrollSummary(user.gym_id, month) });
+    }
+    if (method === 'POST' && pathname === '/api/payroll/adjustments') {
+      requireRole(user, ['owner']);
+      const month = body.month;
+      if (!validPayrollMonth(month)) fail(400, 'شهر الرواتب غير صحيح');
+      const staff = db.prepare(`SELECT id FROM users WHERE gym_id = ? AND id = ?
+        AND role IN ('trainer', 'receptionist')`).get(user.gym_id, body.staff_id);
+      if (!staff) fail(404, 'حساب الموظف غير موجود');
+      if (!['bonus', 'deduction', 'commission'].includes(body.adjustment_type)) {
+        fail(400, 'نوع تعديل الراتب غير صحيح');
+      }
+      const adjustmentId = id();
+      db.prepare(`INSERT INTO payroll_adjustments
+        (id, gym_id, staff_id, payroll_month, adjustment_type, amount, description, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(adjustmentId, user.gym_id, staff.id, month, body.adjustment_type,
+          positiveNumber(body.amount, 'قيمة التعديل'), requiredText(body.description, 'وصف التعديل', 1000),
+          user.id);
+      return sendJson(response, 201, { payroll: payrollSummary(user.gym_id, month) });
+    }
+    const payrollPay = pathname.match(/^\/api\/payroll\/([^/]+)\/pay$/);
+    if (method === 'POST' && payrollPay) {
+      requireRole(user, ['owner']);
+      const staffId = decodeURIComponent(payrollPay[1]);
+      const month = body.month;
+      if (!validPayrollMonth(month)) fail(400, 'شهر الرواتب غير صحيح');
+      const row = payrollSummary(user.gym_id, month).find((item) => item.id === staffId);
+      if (!row) fail(404, 'حساب الموظف غير موجود');
+      if (row.payment_status === 'paid') fail(409, 'تم دفع راتب هذا الموظف لهذا الشهر بالفعل');
+      if (row.net_amount < 0) fail(409, 'صافي الراتب لا يمكن أن يكون سالبًا');
+      const paymentId = id();
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO payroll_payments
+          (id, gym_id, staff_id, payroll_month, base_salary, commissions, bonuses, deductions, net_amount, paid_by)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(paymentId, user.gym_id, staffId, month, row.base_salary, row.commissions,
+            row.bonuses, row.deductions, row.net_amount, user.id);
+        db.prepare(`INSERT INTO operating_expenses
+          (id, gym_id, category, description, amount, expense_date, created_by)
+          VALUES (?, ?, 'staff_payroll', ?, ?, ?, ?)`)
+          .run(id(), user.gym_id, `Payroll ${month}: ${row.name}`, row.net_amount,
+            `${month}-01`, user.id);
+      });
+      return sendJson(response, 200, {
+        payroll: payrollSummary(user.gym_id, month).find((item) => item.id === staffId)
+      });
+    }
+    if (method === 'GET' && pathname === '/api/expenses') {
+      requireRole(user, ['owner']);
+      const expenses = db.prepare(`SELECT * FROM operating_expenses WHERE gym_id = ?
+        ORDER BY expense_date DESC, created_at DESC LIMIT 200`).all(user.gym_id);
+      return sendJson(response, 200, { expenses });
+    }
+    if (method === 'POST' && pathname === '/api/expenses') {
+      requireRole(user, ['owner']);
+      if (!['rent', 'utilities', 'maintenance', 'marketing', 'supplies', 'other'].includes(body.category)) {
+        fail(400, 'تصنيف المصروف غير صحيح');
+      }
+      if (!validDate(body.expense_date)) fail(400, 'تاريخ المصروف غير صحيح');
+      const expenseId = id();
+      db.prepare(`INSERT INTO operating_expenses
+        (id, gym_id, category, description, amount, expense_date, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(expenseId, user.gym_id, body.category, requiredText(body.description, 'وصف المصروف', 1000),
+          positiveNumber(body.amount, 'المبلغ'), body.expense_date, user.id);
+      return sendJson(response, 201, {
+        expense: db.prepare('SELECT * FROM operating_expenses WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, expenseId)
+      });
     }
 
     if (method === 'GET' && pathname === '/api/complaints') {
@@ -1504,8 +1923,50 @@ export function createApp(options = {}) {
       const from = url.searchParams.get('from') || `${month}-01`;
       const to = url.searchParams.get('to') || today;
       if (!validDate(from) || !validDate(to) || from > to) fail(400, 'نطاق التقرير الزمني غير صحيح');
-      const revenue = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM payments
-        WHERE gym_id = ? AND substr(paid_at, 1, 10) BETWEEN ? AND ?`).get(user.gym_id, from, to).total;
+      const membershipRevenue = db.prepare(`SELECT COALESCE(SUM(p.amount), 0) AS total,
+          COALESCE(SUM(CASE WHEN s.kind = 'new' THEN p.amount ELSE 0 END), 0) AS new_revenue,
+          COALESCE(SUM(CASE WHEN s.kind = 'renewal' THEN p.amount ELSE 0 END), 0) AS renewal_revenue
+        FROM payments p JOIN subscriptions s ON s.gym_id = p.gym_id AND s.id = p.subscription_id
+        WHERE p.gym_id = ? AND substr(p.paid_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, from, to);
+      const storeRevenue = db.prepare(`SELECT COALESCE(SUM(total), 0) AS total FROM store_sales
+        WHERE gym_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, from, to).total;
+      const revenue = membershipRevenue.total + storeRevenue;
+      const staffPayroll = db.prepare(`SELECT COALESCE(SUM(net_amount), 0) AS total
+        FROM payroll_payments WHERE gym_id = ? AND substr(paid_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, from, to).total;
+      const operatingExpenses = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total
+        FROM operating_expenses WHERE gym_id = ? AND category != 'staff_payroll'
+          AND expense_date BETWEEN ? AND ?`).get(user.gym_id, from, to).total;
+      const storeCogs = db.prepare(`SELECT COALESCE(SUM(i.quantity * i.unit_cost), 0) AS total
+        FROM store_sale_items i JOIN store_sales s ON s.gym_id = i.gym_id AND s.id = i.sale_id
+        WHERE i.gym_id = ? AND substr(s.created_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, from, to).total;
+      const expenses = staffPayroll + operatingExpenses + storeCogs;
+      const fromDate = new Date(`${from}T00:00:00Z`);
+      const toDate = new Date(`${to}T00:00:00Z`);
+      const periodDays = Math.round((toDate - fromDate) / 86_400_000) + 1;
+      const previousTo = addDays(from, -1);
+      const previousFrom = addDays(previousTo, -(periodDays - 1));
+      const previousMembership = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM payments
+        WHERE gym_id = ? AND substr(paid_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, previousFrom, previousTo).total;
+      const previousStore = db.prepare(`SELECT COALESCE(SUM(total), 0) AS total FROM store_sales
+        WHERE gym_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, previousFrom, previousTo).total;
+      const previousRevenue = previousMembership + previousStore;
+      const previousPayroll = db.prepare(`SELECT COALESCE(SUM(net_amount), 0) AS total
+        FROM payroll_payments WHERE gym_id = ? AND substr(paid_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, previousFrom, previousTo).total;
+      const previousOperating = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total
+        FROM operating_expenses WHERE gym_id = ? AND category != 'staff_payroll'
+          AND expense_date BETWEEN ? AND ?`).get(user.gym_id, previousFrom, previousTo).total;
+      const previousCogs = db.prepare(`SELECT COALESCE(SUM(i.quantity * i.unit_cost), 0) AS total
+        FROM store_sale_items i JOIN store_sales s ON s.gym_id = i.gym_id AND s.id = i.sale_id
+        WHERE i.gym_id = ? AND substr(s.created_at, 1, 10) BETWEEN ? AND ?`)
+        .get(user.gym_id, previousFrom, previousTo).total;
+      const previousExpenses = previousPayroll + previousOperating + previousCogs;
       const activeMembers = db.prepare(`SELECT COUNT(DISTINCT member_id) AS count FROM subscriptions
         WHERE gym_id = ? AND status = 'active' AND start_date <= date('now') AND end_date >= date('now')`)
         .get(user.gym_id).count;
@@ -1520,6 +1981,14 @@ export function createApp(options = {}) {
       const subscriptionCounts = db.prepare(`SELECT kind, COUNT(*) AS count FROM subscriptions
         WHERE gym_id = ? AND substr(created_at, 1, 10) BETWEEN ? AND ? GROUP BY kind`)
         .all(user.gym_id, from, to);
+      const expiringList = db.prepare(`SELECT m.id AS member_id, u.name, s.end_date, p.name AS plan_name
+        FROM subscriptions s JOIN members m ON m.gym_id = s.gym_id AND m.id = s.member_id
+        JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+        JOIN plans p ON p.gym_id = s.gym_id AND p.id = s.plan_id
+        WHERE s.gym_id = ? AND s.status = 'active' AND s.end_date BETWEEN date('now') AND date('now', '+7 day')
+        AND s.id = (SELECT latest.id FROM subscriptions latest WHERE latest.gym_id = s.gym_id
+          AND latest.member_id = s.member_id ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)
+        ORDER BY s.end_date`).all(user.gym_id);
       const topPackages = db.prepare(`SELECT p.id, p.name, COUNT(s.id) AS subscriptions,
           COALESCE(SUM(pay.amount), 0) AS revenue
         FROM subscriptions s JOIN plans p ON p.gym_id = s.gym_id AND p.id = s.plan_id
@@ -1532,18 +2001,37 @@ export function createApp(options = {}) {
         GROUP BY hour ORDER BY count DESC LIMIT 5`).all(user.gym_id, from, to);
       const complaints = db.prepare(`SELECT status, COUNT(*) AS count FROM complaints
         WHERE gym_id = ? GROUP BY status`).all(user.gym_id);
-      return sendJson(response, 200, { period: { from, to }, revenue, active_members: activeMembers,
+      const newSubscriptions = subscriptionCounts.find((row) => row.kind === 'new')?.count || 0;
+      const renewedSubscriptions = subscriptionCounts.find((row) => row.kind === 'renewal')?.count || 0;
+      const allSubscriptions = newSubscriptions + renewedSubscriptions;
+      const renewalRate = allSubscriptions ? renewedSubscriptions / allSubscriptions * 100 : 0;
+      return sendJson(response, 200, { period: { from, to }, revenue, expenses,
+        net_profit: revenue - expenses,
+        revenue_breakdown: { memberships: membershipRevenue.total, new_memberships: membershipRevenue.new_revenue,
+          renewals: membershipRevenue.renewal_revenue, store_sales: storeRevenue },
+        expense_breakdown: { staff_payroll: staffPayroll, operating_expenses: operatingExpenses, store_cogs: storeCogs },
+        previous_period: { from: previousFrom, to: previousTo, revenue: previousRevenue,
+          expenses: previousExpenses, net_profit: previousRevenue - previousExpenses },
+        revenue_change: previousRevenue ? (revenue - previousRevenue) / previousRevenue * 100 : null,
+        renewal_rate: renewalRate, expiring_members_list: expiringList,
+        active_members: activeMembers,
         expiring_members: expiringMembers, expired_members: expiredMembers,
-        checkins, new_subscriptions: subscriptionCounts.find((row) => row.kind === 'new')?.count || 0,
-        renewed_subscriptions: subscriptionCounts.find((row) => row.kind === 'renewal')?.count || 0,
+        checkins, new_subscriptions: newSubscriptions, renewed_subscriptions: renewedSubscriptions,
         top_packages: topPackages, peak_hours: checkinsByHour, complaints });
     }
 
     if (method === 'GET' && pathname === '/api/dashboard') {
       if (user.role === 'super_admin') {
         const stats = db.prepare(`SELECT COUNT(*) AS gyms,
-          SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_gyms,
+          COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_gyms,
+          COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_gyms,
           SUM(CASE WHEN renewal_date BETWEEN date('now') AND date('now', '+30 day') THEN 1 ELSE 0 END) AS expiring_gyms,
+          COALESCE(SUM(CASE WHEN max_members = 0 OR
+            CAST((SELECT COUNT(*) FROM members m WHERE m.gym_id = gyms.id) AS REAL) / max_members >= 0.9
+            THEN 1 ELSE 0 END), 0) AS gyms_near_quota,
+          COALESCE(SUM(subscription_price), 0) AS total_plan_revenue,
+          COALESCE(SUM(CASE WHEN billing_cycle = 'monthly' THEN subscription_price
+            ELSE subscription_price / 12 END), 0) AS monthly_plan_revenue,
           (SELECT COUNT(*) FROM members) AS members FROM gyms`).get();
         return sendJson(response, 200, { role: user.role, stats });
       }
