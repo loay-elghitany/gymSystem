@@ -536,3 +536,26 @@ html[data-theme="dark"] .low-stock-row { background: #3a3020; }
   .store-cart-line .field:first-child { grid-column: 1 / -1; }
   .inline-month-form { align-items: stretch; flex-direction: column; }
 }
+
+.debt-card { padding: 16px; margin: 10px 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); }
+.debt-payment-form { display: flex; align-items: end; gap: 10px; }
+.debt-payment-form .field { flex: 1; margin: 0; }
+.reminder-message { display: inline-block; max-width: 360px; color: var(--muted); white-space: normal; }
+.reminder-logged { opacity: .75; }
+.store-cart-line { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, .35fr) auto; gap: 10px; align-items: end; }
+.store-cart-line .field { margin-bottom: 8px; }
+.member-store-lines { display: grid; gap: 8px; }
+.inline-month-form { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; }
+.inline-month-form .field { min-width: 220px; }
+
+@media (max-width: 760px) {
+  .store-cart-line { grid-template-columns: minmax(0, 1fr) minmax(80px, .45fr) auto; }
+  .debt-payment-form { flex-wrap: wrap; }
+  .reminder-message { max-width: 260px; }
+}
+
+@media (max-width: 460px) {
+  .debt-card { padding: 12px; }
+  .debt-payment-form { flex-direction: column; align-items: stretch; }
+  .reminder-message { max-width: 220px; }
+}

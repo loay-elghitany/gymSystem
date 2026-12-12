@@ -186,6 +186,7 @@ function userView(user) {
     gym_id: user.gym_id,
     username: user.username,
     name: user.name,
+    phone: user.phone || '',
     role: user.role,
     status: user.status,
     role_name: roles[user.role]
@@ -244,10 +245,43 @@ function subscriptionView(subscription) {
   if (!subscription) return null;
   return {
     ...subscription,
+    status: subscription.frozen_at ? 'frozen' : subscription.status,
     active: subscription.status === 'active' &&
       subscription.start_date <= new Date().toISOString().slice(0, 10) &&
       subscription.end_date >= new Date().toISOString().slice(0, 10)
   };
+}
+
+function validPhone(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string' || value.length > 40 || !/^[+()\d\s.-]+$/.test(value)) {
+    fail(400, 'رقم الهاتف غير صحيح');
+  }
+  return value.trim();
+}
+
+function referralBalance(db, gymId, memberId, rewardMode) {
+  return db.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN transaction_type = 'earned' THEN amount ELSE -amount END), 0) AS balance
+    FROM referral_transactions
+    WHERE gym_id = ? AND member_id = ? AND reward_mode = ?`)
+    .get(gymId, memberId, rewardMode).balance;
+}
+
+function addReferralReward(db, gymId, memberId, referredMemberId, paidAmount, totalAmount) {
+  const referrer = db.prepare(`SELECT referred_by_member_id FROM members
+    WHERE gym_id = ? AND id = ?`).get(gymId, memberId);
+  if (!referrer?.referred_by_member_id) return;
+  if (db.prepare(`SELECT 1 FROM referral_transactions WHERE gym_id = ? AND referred_member_id = ?
+    AND transaction_type = 'earned'`).get(gymId, referredMemberId)) return;
+  const settings = db.prepare('SELECT * FROM gym_referral_settings WHERE gym_id = ?').get(gymId);
+  if (!settings?.enabled || settings.bonus_amount <= 0 ||
+      (settings.activation_rule === 'full_payment' && paidAmount < totalAmount) ||
+      (settings.activation_rule === 'first_payment' && paidAmount <= 0)) return;
+  db.prepare(`INSERT INTO referral_transactions
+    (id, gym_id, member_id, referred_member_id, transaction_type, reward_mode, amount)
+    VALUES (?, ?, ?, ?, 'earned', ?, ?)`)
+    .run(id(), gymId, referrer.referred_by_member_id, referredMemberId, settings.reward_mode, settings.bonus_amount);
 }
 
 function validateCredentials(body) {
@@ -793,7 +827,7 @@ export function createApp(options = {}) {
 
     if (method === 'GET' && pathname === '/api/users') {
       requireRole(user, ['owner']);
-      const users = db.prepare(`SELECT u.id, u.gym_id, u.username, u.name, u.role, u.status, u.created_at,
+      const users = db.prepare(`SELECT u.id, u.gym_id, u.username, u.name, u.phone, u.role, u.status, u.created_at,
           COALESCE(c.base_salary, 0) AS base_salary, COALESCE(c.commission_rate, 0) AS commission_rate,
           COALESCE(c.pay_cycle, 'monthly') AS pay_cycle, COALESCE(c.bonus_rules, '') AS bonus_rules
         FROM users u LEFT JOIN staff_compensation c ON c.gym_id = u.gym_id AND c.staff_id = u.id
@@ -807,6 +841,7 @@ export function createApp(options = {}) {
       if (!['receptionist', 'trainer'].includes(role)) fail(400, 'الدور الوظيفي غير صحيح');
       const { username, password } = validateCredentials(body);
       if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+      const phone = validPhone(body.phone);
       const userId = id();
       try {
         const hasCompensation = ['base_salary', 'commission_rate', 'pay_cycle', 'bonus_rules']
@@ -818,10 +853,10 @@ export function createApp(options = {}) {
           fail(400, 'بيانات التعويض أو دورة الدفع غير صحيحة');
         }
         runTransaction(db, () => {
-          db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
-            VALUES (?, ?, ?, ?, ?, ?)`)
+          db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, phone, role)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`)
             .run(userId, user.gym_id, username, hashPassword(password),
-              requiredText(body.name, 'الاسم'), role);
+              requiredText(body.name, 'الاسم'), phone, role);
           if (hasCompensation) db.prepare(`INSERT INTO staff_compensation
             (gym_id, staff_id, base_salary, commission_rate, pay_cycle, bonus_rules)
             VALUES (?, ?, ?, ?, ?, ?)`).run(user.gym_id, userId, salary, commissionRate,
@@ -843,6 +878,12 @@ export function createApp(options = {}) {
         AND role IN ('receptionist', 'trainer')`).get(user.gym_id, staffId);
       if (!staff) fail(404, 'حساب الموظف غير موجود');
       const name = body.name === undefined ? staff.name : requiredText(body.name, 'الاسم');
+      const username = body.username === undefined ? staff.username :
+        requiredText(body.username, 'اسم المستخدم', 64);
+      if (username !== staff.username && db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+        fail(409, 'اسم المستخدم مستخدم بالفعل');
+      }
+      const phone = body.phone === undefined ? staff.phone : validPhone(body.phone);
       const status = body.status === undefined ? staff.status : body.status;
       if (!['active', 'inactive'].includes(status)) fail(400, 'حالة الحساب غير صحيحة');
       let passwordHash = staff.password_hash;
@@ -871,8 +912,9 @@ export function createApp(options = {}) {
         compensation = { salary, commissionRate, payCycle, bonusRules };
       }
       runTransaction(db, () => {
-        db.prepare('UPDATE users SET name = ?, status = ?, password_hash = ? WHERE gym_id = ? AND id = ?')
-          .run(name, status, passwordHash, user.gym_id, staffId);
+        db.prepare(`UPDATE users SET name = ?, username = ?, phone = ?, status = ?, password_hash = ?
+          WHERE gym_id = ? AND id = ?`)
+          .run(name, username, phone, status, passwordHash, user.gym_id, staffId);
         if (compensation) {
         db.prepare(`INSERT INTO staff_compensation
           (gym_id, staff_id, base_salary, commission_rate, pay_cycle, bonus_rules)
@@ -912,6 +954,7 @@ export function createApp(options = {}) {
       requireRole(user, ['owner', 'receptionist']);
       const { username, password } = validateCredentials(body);
       if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+      const phone = validPhone(body.phone);
       const plan = db.prepare('SELECT * FROM plans WHERE gym_id = ? AND id = ?')
         .get(user.gym_id, body.plan_id);
       if (!plan) fail(404, 'الباقة غير موجودة');
@@ -922,30 +965,47 @@ export function createApp(options = {}) {
       if (!validDate(end) || end < start) fail(400, 'تاريخ انتهاء الاشتراك غير صحيح');
       const sessions = body.total_sessions === undefined ? plan.total_sessions :
         body.total_sessions === null ? null : positiveInteger(body.total_sessions, 'عدد الحصص');
+      const paidAmount = positiveNumber(body.paid_amount ?? plan.price, 'المبلغ المدفوع', true);
+      if (paidAmount > plan.price) fail(400, 'المبلغ المدفوع أكبر من سعر الاشتراك');
+      const dueDate = body.due_date || addDays(new Date().toISOString().slice(0, 10), 30);
+      if (!validDate(dueDate)) fail(400, 'تاريخ استحقاق الدين غير صحيح');
+      const referrerId = body.referred_by_member_id || null;
+      if (referrerId && !db.prepare('SELECT 1 FROM members WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, referrerId)) fail(400, 'العضو المحيل غير موجود في هذا الجيم');
       const memberId = id();
       const accountId = id();
       const subId = id();
       try {
         runTransaction(db, () => {
           ensureMemberQuota(db, user.gym_id);
-          db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
-            VALUES (?, ?, ?, ?, ?, 'member')`)
-            .run(accountId, user.gym_id, username, hashPassword(password), requiredText(body.name, 'اسم المتدرب'));
+          db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, phone, role)
+            VALUES (?, ?, ?, ?, ?, ?, 'member')`)
+            .run(accountId, user.gym_id, username, hashPassword(password),
+              requiredText(body.name, 'اسم المتدرب'), phone);
           const trainerId = body.assigned_trainer_id || null;
           if (trainerId) {
             const trainer = db.prepare(`SELECT id FROM users WHERE gym_id = ? AND id = ? AND role = 'trainer'`)
               .get(user.gym_id, trainerId);
             if (!trainer) fail(400, 'المدرب المحدد غير موجود في هذا الجيم');
           }
-          db.prepare('INSERT INTO members (id, gym_id, user_id, assigned_trainer_id) VALUES (?, ?, ?, ?)')
-            .run(memberId, user.gym_id, accountId, trainerId);
+          db.prepare(`INSERT INTO members (id, gym_id, user_id, assigned_trainer_id, referred_by_member_id)
+            VALUES (?, ?, ?, ?, ?)`)
+            .run(memberId, user.gym_id, accountId, trainerId, referrerId);
           const sessionsPerWeek = body.total_sessions === undefined ? plan.sessions_per_week : null;
           db.prepare(`INSERT INTO subscriptions (id, gym_id, member_id, plan_id, start_date, end_date,
             total_sessions, remaining_sessions, sessions_per_week, kind)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`)
             .run(subId, user.gym_id, memberId, plan.id, start, end, sessions, sessions, sessionsPerWeek);
           db.prepare(`INSERT INTO payments (id, gym_id, member_id, subscription_id, amount)
-            VALUES (?, ?, ?, ?, ?)`).run(id(), user.gym_id, memberId, subId, plan.price);
+            VALUES (?, ?, ?, ?, ?)`).run(id(), user.gym_id, memberId, subId, paidAmount);
+          if (paidAmount < plan.price) {
+            db.prepare(`INSERT INTO member_debts (id, gym_id, member_id, source_type, subscription_id,
+              total_amount, paid_amount, remaining_amount, due_date)
+              VALUES (?, ?, ?, 'subscription', ?, ?, ?, ?, ?)`)
+              .run(id(), user.gym_id, memberId, subId, plan.price, paidAmount,
+                plan.price - paidAmount, dueDate);
+          }
+          addReferralReward(db, user.gym_id, memberId, memberId, paidAmount, plan.price);
         });
       } catch (error) {
         if (String(error.message).includes('UNIQUE')) fail(409, 'اسم المستخدم مستخدم بالفعل');
@@ -956,17 +1016,40 @@ export function createApp(options = {}) {
 
     const memberEdit = pathname.match(/^\/api\/members\/([^/]+)$/);
     if (method === 'PATCH' && memberEdit) {
-      requireRole(user, ['owner']);
+      requireRole(user, ['owner', 'receptionist']);
       const memberId = decodeURIComponent(memberEdit[1]);
-      scopedMember(db, user, memberId);
-      const trainerId = body.assigned_trainer_id || null;
+      const member = scopedMember(db, user, memberId, ['owner', 'receptionist']);
+      const account = db.prepare('SELECT * FROM users WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, member.user_id);
+      const username = body.username === undefined ? account.username :
+        requiredText(body.username, 'اسم المستخدم', 64);
+      const phone = body.phone === undefined ? account.phone : validPhone(body.phone);
+      let passwordHash = account.password_hash;
+      if (body.password !== undefined) {
+        const password = requiredText(body.password, 'كلمة المرور', 200);
+        if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+        passwordHash = hashPassword(password);
+      }
+      if (username !== account.username &&
+          db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+        fail(409, 'اسم المستخدم مستخدم بالفعل');
+      }
+      const trainerId = body.assigned_trainer_id === undefined
+        ? member.assigned_trainer_id : body.assigned_trainer_id || null;
+      if (user.role !== 'owner' && body.assigned_trainer_id !== undefined) {
+        fail(403, 'ليست لديك صلاحية لتغيير المدرب');
+      }
       if (trainerId) {
         const trainer = db.prepare(`SELECT id FROM users
           WHERE gym_id = ? AND id = ? AND role = 'trainer'`).get(user.gym_id, trainerId);
         if (!trainer) fail(400, 'المدرب المحدد غير موجود في هذا الجيم');
       }
-      db.prepare('UPDATE members SET assigned_trainer_id = ? WHERE gym_id = ? AND id = ?')
-        .run(trainerId, user.gym_id, memberId);
+      runTransaction(db, () => {
+        db.prepare('UPDATE members SET assigned_trainer_id = ? WHERE gym_id = ? AND id = ?')
+          .run(trainerId, user.gym_id, memberId);
+        db.prepare('UPDATE users SET username = ?, phone = ?, password_hash = ? WHERE gym_id = ? AND id = ?')
+          .run(username, phone, passwordHash, user.gym_id, member.user_id);
+      });
       return sendJson(response, 200, { member: memberSummary(db, user.gym_id, memberId) });
     }
 
@@ -986,6 +1069,16 @@ export function createApp(options = {}) {
       const sessions = body.total_sessions === undefined ? plan.total_sessions :
         body.total_sessions === null ? null : positiveInteger(body.total_sessions, 'عدد الحصص');
       const paymentAmount = positiveNumber(body.amount ?? plan.price, 'المبلغ', true);
+      if (paymentAmount > plan.price) fail(400, 'المبلغ المدفوع أكبر من سعر الاشتراك');
+      const settings = db.prepare('SELECT * FROM gym_referral_settings WHERE gym_id = ?').get(user.gym_id);
+      const availableCredit = settings?.reward_mode === 'subscription'
+        ? referralBalance(db, user.gym_id, memberId, 'subscription') : 0;
+      const referralCredit = body.apply_referral_credit
+        ? Math.min(availableCredit, plan.price - paymentAmount)
+        : 0;
+      const paidTotal = paymentAmount + referralCredit;
+      const dueDate = body.due_date || addDays(new Date().toISOString().slice(0, 10), 30);
+      if (!validDate(dueDate)) fail(400, 'تاريخ استحقاق الدين غير صحيح');
       const subId = id();
       runTransaction(db, () => {
         const sessionsPerWeek = body.total_sessions === undefined ? plan.sessions_per_week : null;
@@ -997,10 +1090,21 @@ export function createApp(options = {}) {
           VALUES (?, ?, ?, ?, ?)`)
           .run(id(), user.gym_id, memberId, subId,
             paymentAmount);
+        if (paidTotal < plan.price) {
+          db.prepare(`INSERT INTO member_debts (id, gym_id, member_id, source_type, subscription_id,
+            total_amount, paid_amount, remaining_amount, due_date)
+            VALUES (?, ?, ?, 'subscription', ?, ?, ?, ?, ?)`)
+            .run(id(), user.gym_id, memberId, subId, plan.price, paidTotal,
+              plan.price - paidTotal, dueDate);
+        }
+        if (referralCredit > 0) db.prepare(`INSERT INTO referral_transactions
+          (id, gym_id, member_id, transaction_type, reward_mode, amount)
+          VALUES (?, ?, ?, 'redeemed', 'subscription', ?)`)
+          .run(id(), user.gym_id, memberId, referralCredit);
       });
       return sendJson(response, 201, {
         subscription: latestSubscription(db, user.gym_id, memberId),
-        payment: { amount: paymentAmount }
+        payment: { amount: paymentAmount, referral_credit: referralCredit, remaining_amount: plan.price - paidTotal }
       });
     }
 
@@ -1030,8 +1134,7 @@ export function createApp(options = {}) {
           VALUES (?, ?, ?, ?, ?, ?)`).run(freezeId, user.gym_id, subscription.id, days, reason, frozenAt);
       });
       return sendJson(response, 200, {
-        subscription: db.prepare('SELECT * FROM subscriptions WHERE gym_id = ? AND id = ?')
-          .get(user.gym_id, subscription.id)
+        subscription: subscriptionView(latestSubscription(db, user.gym_id, memberId))
       });
     }
 
@@ -1052,8 +1155,7 @@ export function createApp(options = {}) {
           .run(user.gym_id, subscription.id);
       });
       return sendJson(response, 200, {
-        subscription: db.prepare('SELECT * FROM subscriptions WHERE gym_id = ? AND id = ?')
-          .get(user.gym_id, subscription.id)
+        subscription: subscriptionView(latestSubscription(db, user.gym_id, memberId))
       });
     }
 
@@ -1628,11 +1730,318 @@ export function createApp(options = {}) {
     }
 
     if (method === 'GET' && pathname === '/api/store/products') {
-      requireRole(user, ['owner', 'receptionist']);
+      requireRole(user, ['owner', 'receptionist', 'member']);
       const products = db.prepare(`SELECT * FROM store_products
         WHERE gym_id = ? ORDER BY category, name_en`).all(user.gym_id);
       return sendJson(response, 200, { products });
     }
+
+    if (pathname === '/api/suppliers' && method === 'GET') {
+      requireRole(user, ['owner', 'receptionist']);
+      const suppliers = db.prepare(`SELECT s.*,
+        COALESCE(SUM(p.remaining_amount), 0) AS balance
+        FROM suppliers s LEFT JOIN supplier_purchases p
+          ON p.gym_id = s.gym_id AND p.supplier_id = s.id
+        WHERE s.gym_id = ? GROUP BY s.id ORDER BY s.name`).all(user.gym_id);
+      return sendJson(response, 200, { suppliers });
+    }
+    if (pathname === '/api/suppliers' && method === 'POST') {
+      requireRole(user, ['owner', 'receptionist']);
+      const supplierId = id();
+      db.prepare(`INSERT INTO suppliers (id, gym_id, name, phone, notes)
+        VALUES (?, ?, ?, ?, ?)`).run(supplierId, user.gym_id,
+        requiredText(body.name, 'اسم المورد', 200), validPhone(body.phone),
+        typeof body.notes === 'string' ? body.notes.slice(0, 2000) : '');
+      return sendJson(response, 201, {
+        supplier: db.prepare('SELECT * FROM suppliers WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, supplierId)
+      });
+    }
+    const supplierEdit = pathname.match(/^\/api\/suppliers\/([^/]+)$/);
+    if (method === 'PATCH' && supplierEdit) {
+      requireRole(user, ['owner', 'receptionist']);
+      const supplierId = decodeURIComponent(supplierEdit[1]);
+      const supplier = db.prepare('SELECT * FROM suppliers WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, supplierId);
+      if (!supplier) fail(404, 'المورد غير موجود');
+      const name = body.name === undefined ? supplier.name : requiredText(body.name, 'اسم المورد', 200);
+      const phone = body.phone === undefined ? supplier.phone : validPhone(body.phone);
+      const notes = body.notes === undefined ? supplier.notes :
+        typeof body.notes === 'string' ? body.notes.slice(0, 2000) : fail(400, 'الملاحظات غير صحيحة');
+      db.prepare('UPDATE suppliers SET name = ?, phone = ?, notes = ? WHERE gym_id = ? AND id = ?')
+        .run(name, phone, notes, user.gym_id, supplierId);
+      return sendJson(response, 200, {
+        supplier: db.prepare('SELECT * FROM suppliers WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, supplierId)
+      });
+    }
+    if (pathname === '/api/supplier-purchases' && method === 'GET') {
+      requireRole(user, ['owner', 'receptionist']);
+      const purchases = db.prepare(`SELECT p.*, s.name AS supplier_name FROM supplier_purchases p
+        JOIN suppliers s ON s.gym_id = p.gym_id AND s.id = p.supplier_id
+        WHERE p.gym_id = ? ORDER BY p.created_at DESC LIMIT 100`).all(user.gym_id);
+      return sendJson(response, 200, { purchases });
+    }
+    if (pathname === '/api/supplier-purchases' && method === 'POST') {
+      requireRole(user, ['owner', 'receptionist']);
+      if (!Array.isArray(body.items) || body.items.length === 0) fail(400, 'أضف منتجًا واحدًا على الأقل');
+      const supplierId = requiredText(body.supplier_id, 'المورد');
+      if (!db.prepare('SELECT 1 FROM suppliers WHERE gym_id = ? AND id = ?').get(user.gym_id, supplierId)) {
+        fail(404, 'المورد غير موجود');
+      }
+      const paymentAmount = positiveNumber(body.paid_amount ?? 0, 'المبلغ المدفوع', true);
+      const purchaseId = id();
+      const purchase = runTransaction(db, () => {
+        const items = new Map();
+        for (const item of body.items) {
+          const productId = requiredText(item.product_id, 'المنتج');
+          const quantity = positiveInteger(item.quantity, 'الكمية');
+          const unitCost = positiveNumber(item.unit_cost, 'سعر التكلفة', true);
+          const existing = items.get(productId);
+          items.set(productId, {
+            quantity: quantity + (existing?.quantity || 0),
+            unitCost,
+            lineTotal: (quantity + (existing?.quantity || 0)) * unitCost
+          });
+        }
+        let total = 0;
+        const resolved = [...items].map(([productId, item]) => {
+          const product = db.prepare('SELECT id FROM store_products WHERE gym_id = ? AND id = ?')
+            .get(user.gym_id, productId);
+          if (!product) fail(404, 'المنتج غير موجود');
+          total += item.lineTotal;
+          return { productId, ...item };
+        });
+        if (paymentAmount > total) fail(400, 'المبلغ المدفوع أكبر من إجمالي الفاتورة');
+        db.prepare(`INSERT INTO supplier_purchases
+          (id, gym_id, supplier_id, total_amount, paid_amount, remaining_amount, notes)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .run(purchaseId, user.gym_id, supplierId, total, paymentAmount, total - paymentAmount,
+            typeof body.notes === 'string' ? body.notes.slice(0, 2000) : '');
+        const updateStock = db.prepare(`UPDATE store_products SET stock_quantity = stock_quantity + ?,
+          cost_price = ?, updated_at = datetime('now') WHERE gym_id = ? AND id = ?`);
+        const insertItem = db.prepare(`INSERT INTO supplier_purchase_items
+          (id, gym_id, supplier_purchase_id, product_id, quantity, unit_cost, line_total)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`);
+        for (const item of resolved) {
+          updateStock.run(item.quantity, item.unitCost, user.gym_id, item.productId);
+          insertItem.run(id(), user.gym_id, purchaseId, item.productId, item.quantity,
+            item.unitCost, item.lineTotal);
+        }
+        if (paymentAmount > 0) db.prepare(`INSERT INTO supplier_payments
+          (id, gym_id, supplier_purchase_id, supplier_id, amount, note)
+          VALUES (?, ?, ?, ?, ?, ?)`).run(id(), user.gym_id, purchaseId, supplierId,
+          paymentAmount, 'Initial invoice payment');
+        return { id: purchaseId, total_amount: total, paid_amount: paymentAmount,
+          remaining_amount: total - paymentAmount };
+      });
+      return sendJson(response, 201, { purchase });
+    }
+    const supplierPayment = pathname.match(/^\/api\/supplier-purchases\/([^/]+)\/payments$/);
+    if (method === 'POST' && supplierPayment) {
+      requireRole(user, ['owner', 'receptionist']);
+      const purchaseId = decodeURIComponent(supplierPayment[1]);
+      const amount = positiveNumber(body.amount, 'المبلغ المدفوع');
+      runTransaction(db, () => {
+        const purchase = db.prepare(`SELECT * FROM supplier_purchases WHERE gym_id = ? AND id = ?`)
+          .get(user.gym_id, purchaseId);
+        if (!purchase) fail(404, 'فاتورة المورد غير موجودة');
+        if (amount > purchase.remaining_amount) fail(400, 'المبلغ أكبر من الرصيد المتبقي');
+        db.prepare(`UPDATE supplier_purchases SET paid_amount = paid_amount + ?,
+          remaining_amount = remaining_amount - ? WHERE gym_id = ? AND id = ?`)
+          .run(amount, amount, user.gym_id, purchaseId);
+        db.prepare(`INSERT INTO supplier_payments
+          (id, gym_id, supplier_purchase_id, supplier_id, amount, note)
+          VALUES (?, ?, ?, ?, ?, ?)`).run(id(), user.gym_id, purchaseId, purchase.supplier_id,
+          amount, typeof body.note === 'string' ? body.note.slice(0, 1000) : '');
+      });
+      return sendJson(response, 200, {
+        purchase: db.prepare('SELECT * FROM supplier_purchases WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, purchaseId)
+      });
+    }
+
+    if (pathname === '/api/referrals/settings' && method === 'GET') {
+      requireRole(user, ['owner']);
+      const settings = db.prepare('SELECT * FROM gym_referral_settings WHERE gym_id = ?')
+        .get(user.gym_id) || { gym_id: user.gym_id, enabled: 0, bonus_amount: 0,
+          reward_mode: 'subscription', activation_rule: 'first_payment' };
+      return sendJson(response, 200, { settings });
+    }
+    if (pathname === '/api/referrals/settings' && method === 'PATCH') {
+      requireRole(user, ['owner']);
+      const current = db.prepare('SELECT * FROM gym_referral_settings WHERE gym_id = ?')
+        .get(user.gym_id) || { enabled: 0, bonus_amount: 0, reward_mode: 'subscription',
+          activation_rule: 'first_payment' };
+      const settings = {
+        enabled: body.enabled === undefined ? current.enabled : body.enabled ? 1 : 0,
+        bonus_amount: body.bonus_amount === undefined ? current.bonus_amount :
+          positiveNumber(body.bonus_amount, 'قيمة المكافأة', true),
+        reward_mode: body.reward_mode ?? current.reward_mode,
+        activation_rule: body.activation_rule ?? current.activation_rule
+      };
+      if (!['subscription', 'store'].includes(settings.reward_mode) ||
+          !['first_payment', 'full_payment'].includes(settings.activation_rule)) {
+        fail(400, 'إعدادات برنامج الإحالة غير صحيحة');
+      }
+      db.prepare(`INSERT INTO gym_referral_settings
+        (gym_id, enabled, bonus_amount, reward_mode, activation_rule)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (gym_id) DO UPDATE SET enabled = excluded.enabled,
+          bonus_amount = excluded.bonus_amount, reward_mode = excluded.reward_mode,
+          activation_rule = excluded.activation_rule`)
+        .run(user.gym_id, settings.enabled, settings.bonus_amount,
+          settings.reward_mode, settings.activation_rule);
+      return sendJson(response, 200, { settings: { gym_id: user.gym_id, ...settings } });
+    }
+    if (pathname === '/api/referrals/mine' && method === 'GET') {
+      requireRole(user, ['member']);
+      const memberId = memberForUser(db, user).id;
+      const balance = db.prepare(`SELECT reward_mode,
+        SUM(CASE WHEN transaction_type = 'earned' THEN amount ELSE -amount END) AS balance
+        FROM referral_transactions WHERE gym_id = ? AND member_id = ? GROUP BY reward_mode`)
+        .all(user.gym_id, memberId);
+      const transactions = db.prepare(`SELECT * FROM referral_transactions
+        WHERE gym_id = ? AND member_id = ? ORDER BY created_at DESC`)
+        .all(user.gym_id, memberId);
+      return sendJson(response, 200, { balance, transactions });
+    }
+
+    const memberDebts = pathname.match(/^\/api\/members\/([^/]+)\/debts$/);
+    if (method === 'GET' && memberDebts) {
+      const member = requireStaffMember(db, user, decodeURIComponent(memberDebts[1]));
+      db.prepare(`UPDATE member_debts SET status = 'overdue'
+        WHERE gym_id = ? AND member_id = ? AND remaining_amount > 0 AND due_date < date('now')`)
+        .run(user.gym_id, member.id);
+      db.prepare(`UPDATE member_debts SET status = 'open'
+        WHERE gym_id = ? AND member_id = ? AND remaining_amount > 0 AND due_date >= date('now')`)
+        .run(user.gym_id, member.id);
+      const debts = db.prepare(`SELECT * FROM member_debts WHERE gym_id = ? AND member_id = ?
+        ORDER BY CASE status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, due_date`)
+        .all(user.gym_id, member.id).map((debt) => ({
+          ...debt,
+          payments: db.prepare(`SELECT amount, note, paid_at FROM debt_payments
+            WHERE gym_id = ? AND debt_id = ? ORDER BY paid_at DESC`)
+            .all(user.gym_id, debt.id)
+        }));
+      return sendJson(response, 200, { debts });
+    }
+    const debtEdit = pathname.match(/^\/api\/debts\/([^/]+)$/);
+    if (method === 'PATCH' && debtEdit) {
+      requireRole(user, ['owner', 'receptionist', 'trainer']);
+      const debtId = decodeURIComponent(debtEdit[1]);
+      const debt = db.prepare('SELECT * FROM member_debts WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, debtId);
+      if (!debt) fail(404, 'الدين غير موجود');
+      requireStaffMember(db, user, debt.member_id);
+      if (!validDate(body.due_date)) fail(400, 'تاريخ استحقاق الدين غير صحيح');
+      db.prepare(`UPDATE member_debts SET due_date = ?,
+        status = CASE WHEN remaining_amount = 0 THEN 'paid'
+          WHEN ? < date('now') THEN 'overdue' ELSE 'open' END
+        WHERE gym_id = ? AND id = ?`)
+        .run(body.due_date, body.due_date, user.gym_id, debtId);
+      return sendJson(response, 200, {
+        debt: db.prepare('SELECT * FROM member_debts WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, debtId)
+      });
+    }
+    const debtPayment = pathname.match(/^\/api\/debts\/([^/]+)\/payments$/);
+    if (method === 'POST' && debtPayment) {
+      requireRole(user, ['owner', 'receptionist', 'member']);
+      const debtId = decodeURIComponent(debtPayment[1]);
+      const amount = positiveNumber(body.amount, 'المبلغ المدفوع');
+      const debt = db.prepare('SELECT * FROM member_debts WHERE gym_id = ? AND id = ?')
+        .get(user.gym_id, debtId);
+      if (!debt) fail(404, 'الدين غير موجود');
+      if (user.role === 'member' && memberForUser(db, user).id !== debt.member_id) fail(404, 'الدين غير موجود');
+      if (amount > debt.remaining_amount) fail(400, 'المبلغ أكبر من الرصيد المتبقي');
+      runTransaction(db, () => {
+        const remaining = debt.remaining_amount - amount;
+        db.prepare(`UPDATE member_debts SET paid_amount = paid_amount + ?, remaining_amount = ?,
+          status = CASE WHEN ? = 0 THEN 'paid'
+            WHEN due_date < date('now') THEN 'overdue' ELSE 'open' END
+          WHERE gym_id = ? AND id = ?`)
+          .run(amount, remaining, remaining, user.gym_id, debtId);
+        db.prepare(`INSERT INTO debt_payments (id, gym_id, debt_id, member_id, amount, note)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(id(), user.gym_id, debtId, debt.member_id, amount,
+            typeof body.note === 'string' ? body.note.slice(0, 1000) : '');
+        if (debt.source_type === 'subscription') {
+          addReferralReward(db, user.gym_id, debt.member_id, debt.member_id,
+            debt.paid_amount + amount, debt.total_amount);
+        }
+      });
+      return sendJson(response, 201, {
+        debt: db.prepare('SELECT * FROM member_debts WHERE gym_id = ? AND id = ?')
+          .get(user.gym_id, debtId)
+      });
+    }
+
+    if (pathname === '/api/reminders' && method === 'GET') {
+      requireRole(user, ['owner', 'receptionist']);
+      const before = url.searchParams.get('before') || addDays(new Date().toISOString().slice(0, 10), 7);
+      if (!validDate(before)) fail(400, 'تاريخ التذكير غير صحيح');
+      const isEnglish = url.searchParams.get('lang') === 'en';
+      const debts = db.prepare(`SELECT d.id AS debt_id, d.member_id, d.due_date, d.remaining_amount,
+          d.status, u.name AS member_name, u.phone
+        FROM member_debts d JOIN members m ON m.gym_id = d.gym_id AND m.id = d.member_id
+        JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+        WHERE d.gym_id = ? AND d.remaining_amount > 0 AND
+          (d.due_date <= ? OR d.due_date < date('now')) ORDER BY d.due_date`)
+        .all(user.gym_id, before);
+      const expirations = db.prepare(`SELECT s.id AS subscription_id, s.member_id, s.end_date AS due_date,
+          u.name AS member_name, u.phone
+        FROM subscriptions s JOIN members m ON m.gym_id = s.gym_id AND m.id = s.member_id
+        JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+        WHERE s.gym_id = ? AND s.status = 'active' AND s.frozen_at IS NULL
+          AND s.end_date BETWEEN date('now') AND ? AND s.id = (
+            SELECT latest.id FROM subscriptions latest WHERE latest.gym_id = s.gym_id
+              AND latest.member_id = s.member_id
+            ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)
+        ORDER BY s.end_date`).all(user.gym_id, before);
+      const reminders = [...debts.map((debt) => ({
+        ...debt, reminder_type: debt.status === 'overdue' || debt.due_date < new Date().toISOString().slice(0, 10)
+          ? 'overdue' : 'debt'
+      })), ...expirations.map((item) => ({ ...item, reminder_type: 'subscription' }))];
+      const logs = db.prepare(`SELECT * FROM debt_reminder_logs WHERE gym_id = ?`)
+        .all(user.gym_id);
+      for (const reminder of reminders) {
+        reminder.sent_at = logs.find((log) => log.member_id === reminder.member_id &&
+          log.reminder_type === reminder.reminder_type &&
+          (reminder.debt_id ? log.debt_id === reminder.debt_id : log.subscription_id === reminder.subscription_id))?.sent_at || null;
+        const message = reminder.reminder_type === 'subscription'
+          ? (isEnglish
+            ? `Hello ${reminder.member_name}, your gym subscription expires on ${reminder.due_date}. Please contact reception to renew.`
+            : `مرحبًا ${reminder.member_name}، ينتهي اشتراكك في ${reminder.due_date}. يرجى التواصل مع الاستقبال للتجديد.`)
+          : (isEnglish
+            ? `Hello ${reminder.member_name}, your payment of ${reminder.remaining_amount} is ${reminder.reminder_type === 'overdue' ? 'overdue' : `due by ${reminder.due_date}`}. Please contact reception.`
+            : `مرحبًا ${reminder.member_name}، ${reminder.reminder_type === 'overdue' ? 'لديك رصيد متأخر' : `يستحق عليك سداد مبلغ قبل ${reminder.due_date}`} بقيمة ${reminder.remaining_amount}. يرجى التواصل مع الاستقبال.`);
+        reminder.message = message;
+        reminder.whatsapp_url = reminder.phone
+          ? `https://wa.me/${reminder.phone.replace(/\D/g, '')}?text=${encodeURIComponent(message)}`
+          : null;
+      }
+      return sendJson(response, 200, { reminders, before });
+    }
+    if (pathname === '/api/reminders/log' && method === 'POST') {
+      requireRole(user, ['owner', 'receptionist']);
+      const type = body.reminder_type;
+      if (!['debt', 'overdue', 'subscription'].includes(type)) fail(400, 'نوع التذكير غير صحيح');
+      const memberId = requiredText(body.member_id, 'المتدرب');
+      if (!db.prepare('SELECT 1 FROM members WHERE gym_id = ? AND id = ?').get(user.gym_id, memberId)) {
+        fail(404, 'المتدرب غير موجود');
+      }
+      const debtId = body.debt_id || null;
+      const subscriptionId = body.subscription_id || null;
+      if ((type === 'subscription' && (!subscriptionId || debtId)) ||
+          (type !== 'subscription' && (!debtId || subscriptionId))) fail(400, 'بيانات التذكير غير مكتملة');
+      db.prepare(`INSERT INTO debt_reminder_logs
+        (id, gym_id, member_id, debt_id, subscription_id, reminder_type, sent_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(id(), user.gym_id, memberId, debtId, subscriptionId, type, user.id);
+      return sendJson(response, 201, { logged: true });
+    }
+
     if (method === 'POST' && pathname === '/api/store/products') {
       requireRole(user, ['owner', 'receptionist']);
       const productId = id();
@@ -1699,13 +2108,15 @@ export function createApp(options = {}) {
         .all(user.gym_id);
       return sendJson(response, 200, { sales, top_items: topItems });
     }
-    if (method === 'POST' && pathname === '/api/store/sales') {
-      requireRole(user, ['owner', 'receptionist']);
+    if (method === 'POST' && ['/api/store/sales', '/api/store/orders'].includes(pathname)) {
+      requireRole(user, ['owner', 'receptionist', 'member']);
       if (!Array.isArray(body.items) || body.items.length === 0) fail(400, 'أضف منتجًا واحدًا على الأقل');
-      if (!['cash', 'instapay_transfer', 'card'].includes(body.payment_method)) {
+      const paymentMethod = body.payment_method || 'cash';
+      if (!['cash', 'instapay_transfer', 'card'].includes(paymentMethod)) {
         fail(400, 'طريقة الدفع غير صحيحة');
       }
-      const memberId = body.member_id ? requiredText(body.member_id, 'معرّف المتدرب') : null;
+      const memberId = user.role === 'member' ? memberForUser(db, user).id :
+        body.member_id ? requiredText(body.member_id, 'معرّف المتدرب') : null;
       if (memberId && !db.prepare('SELECT 1 FROM members WHERE gym_id = ? AND id = ?').get(user.gym_id, memberId)) {
         fail(404, 'المتدرب غير موجود');
       }
@@ -1725,9 +2136,21 @@ export function createApp(options = {}) {
           return { product, quantity, lineTotal: product.selling_price * quantity };
         });
         const total = lines.reduce((sum, line) => sum + line.lineTotal, 0);
-        db.prepare(`INSERT INTO store_sales (id, gym_id, member_id, created_by, payment_method, total)
-          VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(saleId, user.gym_id, memberId, user.id, body.payment_method, total);
+        const paymentAmount = positiveNumber(body.paid_amount ?? total, 'المبلغ المدفوع', true);
+        if (paymentAmount > total) fail(400, 'المبلغ المدفوع أكبر من إجمالي الطلب');
+        const settings = db.prepare('SELECT * FROM gym_referral_settings WHERE gym_id = ?').get(user.gym_id);
+        const availableCredit = memberId && settings?.reward_mode === 'store'
+          ? referralBalance(db, user.gym_id, memberId, 'store') : 0;
+        const referralCredit = memberId && body.apply_referral_credit
+          ? Math.min(availableCredit, total - paymentAmount) : 0;
+        const paidTotal = paymentAmount + referralCredit;
+        const dueDate = body.due_date || addDays(new Date().toISOString().slice(0, 10), 30);
+        if (!validDate(dueDate)) fail(400, 'تاريخ استحقاق الدين غير صحيح');
+        db.prepare(`INSERT INTO store_sales
+          (id, gym_id, member_id, created_by, payment_method, total, paid_amount, remaining_amount)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(saleId, user.gym_id, memberId, user.id, paymentMethod, total,
+            paidTotal, total - paidTotal);
         const decrementStock = db.prepare(`UPDATE store_products SET stock_quantity = stock_quantity - ?,
           updated_at = datetime('now') WHERE gym_id = ? AND id = ? AND stock_quantity >= ?`);
         const insertLine = db.prepare(`INSERT INTO store_sale_items
@@ -1739,7 +2162,18 @@ export function createApp(options = {}) {
           insertLine.run(id(), user.gym_id, saleId, product.id, quantity,
             product.selling_price, product.cost_price, lineTotal);
         }
-        return { id: saleId, total, payment_method: body.payment_method };
+        if (memberId && paidTotal < total) {
+          db.prepare(`INSERT INTO member_debts (id, gym_id, member_id, source_type, store_sale_id,
+            total_amount, paid_amount, remaining_amount, due_date)
+            VALUES (?, ?, ?, 'store', ?, ?, ?, ?, ?)`)
+            .run(id(), user.gym_id, memberId, saleId, total, paidTotal, total - paidTotal, dueDate);
+        }
+        if (referralCredit > 0) db.prepare(`INSERT INTO referral_transactions
+          (id, gym_id, member_id, transaction_type, reward_mode, amount)
+          VALUES (?, ?, ?, 'redeemed', 'store', ?)`)
+          .run(id(), user.gym_id, memberId, referralCredit);
+        return { id: saleId, total, paid_amount: paidTotal, remaining_amount: total - paidTotal,
+          referral_credit: referralCredit, payment_method: paymentMethod };
       });
       sale.items = db.prepare(`SELECT i.quantity, i.unit_price, i.line_total, p.name_ar, p.name_en
         FROM store_sale_items i JOIN store_products p ON p.gym_id = i.gym_id AND p.id = i.product_id
@@ -2064,7 +2498,7 @@ export function createApp(options = {}) {
 
   function memberSummary(database, gymId, memberId) {
     const member = database.prepare(`SELECT m.id, m.gym_id, m.assigned_trainer_id,
-      u.name, u.username, u.id AS user_id FROM members m JOIN users u
+      m.referred_by_member_id, u.name, u.username, u.phone, u.id AS user_id FROM members m JOIN users u
       ON u.gym_id = m.gym_id AND u.id = m.user_id WHERE m.gym_id = ? AND m.id = ?`)
       .get(gymId, memberId);
     return { ...member, subscription: subscriptionView(latestSubscription(database, gymId, memberId)) };

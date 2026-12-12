@@ -698,6 +698,9 @@ test('subscription freeze blocks check-in and unfreeze extends expiry by the fro
     method: 'POST', token: owner, body: { days: 7, reason: 'Travel' }
   });
   assert.equal(frozen.status, 200);
+  assert.equal(frozen.data.subscription.status, 'frozen');
+  assert.equal(frozen.data.subscription.freeze_days, 7);
+  assert.equal(frozen.data.subscription.freeze_reason, 'Travel');
   const qrToken = app.db.prepare('SELECT qr_token FROM gyms WHERE id = ?').get('demo-gym').qr_token;
   const blocked = await app.request('/api/check-in', {
     method: 'POST', token: member, body: { qr_token: qrToken }
@@ -712,4 +715,177 @@ test('subscription freeze blocks check-in and unfreeze extends expiry by the fro
   expected.setUTCDate(expected.getUTCDate() + 7);
   assert.equal(after.end_date, expected.toISOString().slice(0, 10));
   assert.equal(after.frozen_at, null);
+});
+
+test('supplier invoices atomically increase stock and track partial payments', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const created = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'مصل', name_en: 'Whey', category: 'supplements',
+      selling_price: 100, cost_price: 50, stock_quantity: 2 }
+  });
+  const supplier = await app.request('/api/suppliers', {
+    method: 'POST', token: owner, body: { name: 'Local supplier', phone: '+201234567890' }
+  });
+  assert.equal(supplier.status, 201);
+  const invoice = await app.request('/api/supplier-purchases', {
+    method: 'POST', token: owner, body: {
+      supplier_id: supplier.data.supplier.id, paid_amount: 20,
+      items: [{ product_id: created.data.product.id, quantity: 3, unit_cost: 40 }]
+    }
+  });
+  assert.equal(invoice.status, 201);
+  assert.equal(invoice.data.purchase.total_amount, 120);
+  assert.equal(invoice.data.purchase.remaining_amount, 100);
+  assert.equal(app.db.prepare('SELECT stock_quantity FROM store_products WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', created.data.product.id).stock_quantity, 5);
+  const payment = await app.request(`/api/supplier-purchases/${invoice.data.purchase.id}/payments`, {
+    method: 'POST', token: owner, body: { amount: 25, note: 'Part payment' }
+  });
+  assert.equal(payment.status, 200);
+  assert.equal(payment.data.purchase.paid_amount, 45);
+  assert.equal(payment.data.purchase.remaining_amount, 75);
+});
+
+test('member storefront orders deduct stock and create debt with a deadline', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const member = await app.login('member', 'Member123!');
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'مشروب', name_en: 'Drink', category: 'drinks',
+      selling_price: 30, cost_price: 10, stock_quantity: 4 }
+  });
+  const dueDate = new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10);
+  const order = await app.request('/api/store/orders', {
+    method: 'POST', token: member, body: {
+      items: [{ product_id: product.data.product.id, quantity: 2 }],
+      paid_amount: 20, due_date: dueDate
+    }
+  });
+  assert.equal(order.status, 201);
+  assert.equal(order.data.sale.total, 60);
+  assert.equal(order.data.sale.remaining_amount, 40);
+  assert.equal(app.db.prepare('SELECT stock_quantity FROM store_products WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', product.data.product.id).stock_quantity, 2);
+  const debts = await app.request('/api/members/demo-member/debts', { token: member });
+  assert.equal(debts.data.debts[0].source_type, 'store');
+  assert.equal(debts.data.debts[0].remaining_amount, 40);
+  assert.equal(debts.data.debts[0].due_date, dueDate);
+  const settlement = await app.request(`/api/debts/${debts.data.debts[0].id}/payments`, {
+    method: 'POST', token: member, body: { amount: 40 }
+  });
+  assert.equal(settlement.status, 201);
+  assert.equal(settlement.data.debt.status, 'paid');
+});
+
+test('phone and account credentials can be updated with role and tenant checks', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const reception = await app.login('reception', 'Reception123!');
+  const memberUpdate = await app.request('/api/members/demo-member', {
+    method: 'PATCH', token: reception,
+    body: { username: 'member-updated', password: 'MemberUpdated123!', phone: '+201234567890' }
+  });
+  assert.equal(memberUpdate.status, 200);
+  assert.equal(memberUpdate.data.member.username, 'member-updated');
+  assert.equal(memberUpdate.data.member.phone, '+201234567890');
+  assert.equal((await app.login('member-updated', 'MemberUpdated123!')).length > 0, true);
+
+  const staff = await app.request('/api/users', {
+    method: 'POST', token: owner,
+    body: { name: 'New trainer', username: 'new-trainer', password: 'TrainerNew123!',
+      phone: '+201112223333', role: 'trainer' }
+  });
+  assert.equal(staff.status, 201);
+  const update = await app.request(`/api/users/${staff.data.user.id}`, {
+    method: 'PATCH', token: owner,
+    body: { username: 'trainer-updated', password: 'TrainerUpdated123!', phone: '+201111111111' }
+  });
+  assert.equal(update.status, 200);
+  assert.equal(update.data.user.phone, '+201111111111');
+  assert.equal((await app.login('trainer-updated', 'TrainerUpdated123!')).length > 0, true);
+  assert.equal((await app.request('/api/users/demo-trainer', {
+    method: 'PATCH', token: reception, body: { username: 'not-allowed' }
+  })).status, 403);
+});
+
+test('localized WhatsApp reminders provide a direct link and record sent status', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  await app.request('/api/members/demo-member', {
+    method: 'PATCH', token: receptionist, body: { phone: '+20 (123) 456-7890' }
+  });
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'ماء', name_en: 'Water', category: 'drinks',
+      selling_price: 25, cost_price: 5, stock_quantity: 2 }
+  });
+  const dueDate = new Date().toISOString().slice(0, 10);
+  const order = await app.request('/api/store/orders', {
+    method: 'POST', token: await app.login('member', 'Member123!'),
+    body: { items: [{ product_id: product.data.product.id, quantity: 1 }],
+      paid_amount: 0, due_date: dueDate }
+  });
+  const debtId = app.db.prepare(`SELECT id FROM member_debts WHERE gym_id = ?
+    AND store_sale_id = ?`).get('demo-gym', order.data.sale.id).id;
+  const list = await app.request(`/api/reminders?before=${dueDate}&lang=en`, { token: receptionist });
+  const reminder = list.data.reminders.find((item) => item.debt_id === debtId);
+  assert.ok(reminder);
+  assert.match(reminder.message, /Hello/);
+  assert.match(reminder.whatsapp_url, /^https:\/\/wa\.me\/201234567890\?text=/);
+  const logged = await app.request('/api/reminders/log', {
+    method: 'POST', token: receptionist,
+    body: { member_id: 'demo-member', debt_id: debtId, reminder_type: reminder.reminder_type }
+  });
+  assert.equal(logged.status, 201);
+  const refreshed = await app.request(`/api/reminders?before=${dueDate}&lang=en`, { token: receptionist });
+  assert.ok(refreshed.data.reminders.find((item) => item.debt_id === debtId).sent_at);
+});
+
+test('referral bonuses activate on full subscription payment and redeem against store orders', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  await app.request('/api/referrals/settings', {
+    method: 'PATCH', token: owner,
+    body: { enabled: true, bonus_amount: 100, reward_mode: 'store', activation_rule: 'full_payment' }
+  });
+  const plans = await app.request('/api/plans', { token: owner });
+  const plan = plans.data.plans[0];
+  const dueDate = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  const created = await app.request('/api/members', {
+    method: 'POST', token: owner, body: {
+      name: 'Referred member', username: 'referred-member', password: 'Referred123!',
+      plan_id: plan.id, referred_by_member_id: 'demo-member',
+      paid_amount: 0, due_date: dueDate
+    }
+  });
+  assert.equal(created.status, 201);
+  const member = await app.login('referred-member', 'Referred123!');
+  const empty = await app.request('/api/referrals/mine', { token: await app.login('member', 'Member123!') });
+  assert.equal(empty.data.balance.length, 0);
+  const debt = (await app.request(`/api/members/${created.data.member.id}/debts`, { token: member })).data.debts[0];
+  const paid = await app.request(`/api/debts/${debt.id}/payments`, {
+    method: 'POST', token: member, body: { amount: debt.remaining_amount }
+  });
+  assert.equal(paid.status, 201);
+  const referrer = await app.request('/api/referrals/mine', { token: await app.login('member', 'Member123!') });
+  assert.equal(referrer.data.balance[0].balance, 100);
+
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'وجبة', name_en: 'Snack', category: 'snacks',
+      selling_price: 100, cost_price: 20, stock_quantity: 3 }
+  });
+  const redeemed = await app.request('/api/store/orders', {
+    method: 'POST', token: await app.login('member', 'Member123!'),
+    body: { items: [{ product_id: product.data.product.id, quantity: 1 }],
+      paid_amount: 0, apply_referral_credit: true }
+  });
+  assert.equal(redeemed.status, 201);
+  assert.equal(redeemed.data.sale.referral_credit, 100);
+  const balance = await app.request('/api/referrals/mine', { token: await app.login('member', 'Member123!') });
+  assert.equal(balance.data.balance[0].balance, 0);
 });

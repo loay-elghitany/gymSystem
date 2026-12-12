@@ -54,6 +54,7 @@ export function createDatabase(
       username TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
       role TEXT NOT NULL CHECK (role IN ('super_admin', 'owner', 'receptionist', 'trainer', 'member')),
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -77,6 +78,7 @@ export function createDatabase(
       gym_id TEXT NOT NULL REFERENCES gyms(id),
       user_id TEXT NOT NULL,
       assigned_trainer_id TEXT,
+      referred_by_member_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE (gym_id, id),
       UNIQUE (gym_id, user_id),
@@ -322,6 +324,8 @@ export function createDatabase(
       created_by TEXT NOT NULL,
       payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'instapay_transfer', 'card')),
       total REAL NOT NULL CHECK (total >= 0),
+      paid_amount REAL NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+      remaining_amount REAL NOT NULL DEFAULT 0 CHECK (remaining_amount >= 0),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE (gym_id, id),
       FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
@@ -416,6 +420,119 @@ export function createDatabase(
       resumed_at TEXT,
       FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id)
     );
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS supplier_purchases (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      supplier_id TEXT NOT NULL,
+      total_amount REAL NOT NULL CHECK (total_amount >= 0),
+      paid_amount REAL NOT NULL CHECK (paid_amount >= 0),
+      remaining_amount REAL NOT NULL CHECK (remaining_amount >= 0),
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, supplier_id) REFERENCES suppliers(gym_id, id),
+      CHECK (paid_amount + remaining_amount = total_amount)
+    );
+    CREATE TABLE IF NOT EXISTS supplier_purchase_items (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      supplier_purchase_id TEXT NOT NULL,
+      product_id TEXT NOT NULL,
+      quantity INTEGER NOT NULL CHECK (quantity > 0),
+      unit_cost REAL NOT NULL CHECK (unit_cost >= 0),
+      line_total REAL NOT NULL CHECK (line_total >= 0),
+      FOREIGN KEY (gym_id, supplier_purchase_id) REFERENCES supplier_purchases(gym_id, id),
+      FOREIGN KEY (gym_id, product_id) REFERENCES store_products(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS supplier_payments (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      supplier_purchase_id TEXT NOT NULL,
+      supplier_id TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount > 0),
+      note TEXT NOT NULL DEFAULT '',
+      paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, supplier_purchase_id) REFERENCES supplier_purchases(gym_id, id),
+      FOREIGN KEY (gym_id, supplier_id) REFERENCES suppliers(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS member_debts (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      source_type TEXT NOT NULL CHECK (source_type IN ('subscription', 'store')),
+      subscription_id TEXT,
+      store_sale_id TEXT,
+      total_amount REAL NOT NULL CHECK (total_amount >= 0),
+      paid_amount REAL NOT NULL CHECK (paid_amount >= 0),
+      remaining_amount REAL NOT NULL CHECK (remaining_amount >= 0),
+      due_date TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'overdue', 'paid')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id),
+      FOREIGN KEY (gym_id, store_sale_id) REFERENCES store_sales(gym_id, id),
+      CHECK (paid_amount + remaining_amount = total_amount),
+      CHECK ((source_type = 'subscription' AND subscription_id IS NOT NULL AND store_sale_id IS NULL) OR
+             (source_type = 'store' AND store_sale_id IS NOT NULL AND subscription_id IS NULL))
+    );
+    CREATE TABLE IF NOT EXISTS debt_payments (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      debt_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount > 0),
+      note TEXT NOT NULL DEFAULT '',
+      paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, debt_id) REFERENCES member_debts(gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS debt_reminder_logs (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      debt_id TEXT,
+      subscription_id TEXT,
+      reminder_type TEXT NOT NULL CHECK (reminder_type IN ('debt', 'overdue', 'subscription')),
+      sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+      sent_by TEXT NOT NULL,
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, debt_id) REFERENCES member_debts(gym_id, id),
+      FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id),
+      FOREIGN KEY (gym_id, sent_by) REFERENCES users(gym_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS gym_referral_settings (
+      gym_id TEXT PRIMARY KEY REFERENCES gyms(id),
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+      bonus_amount REAL NOT NULL DEFAULT 0 CHECK (bonus_amount >= 0),
+      reward_mode TEXT NOT NULL DEFAULT 'subscription' CHECK (reward_mode IN ('subscription', 'store')),
+      activation_rule TEXT NOT NULL DEFAULT 'first_payment'
+        CHECK (activation_rule IN ('first_payment', 'full_payment'))
+    );
+    CREATE TABLE IF NOT EXISTS referral_transactions (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      member_id TEXT NOT NULL,
+      referred_member_id TEXT,
+      transaction_type TEXT NOT NULL CHECK (transaction_type IN ('earned', 'redeemed')),
+      reward_mode TEXT NOT NULL CHECK (reward_mode IN ('subscription', 'store')),
+      amount REAL NOT NULL CHECK (amount > 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, referred_member_id) REFERENCES members(gym_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_supplier_purchases_balance ON supplier_purchases(gym_id, remaining_amount);
+    CREATE INDEX IF NOT EXISTS idx_member_debts_member ON member_debts(gym_id, member_id, status, due_date);
+    CREATE INDEX IF NOT EXISTS idx_debt_reminder_logs ON debt_reminder_logs(gym_id, sent_at);
     CREATE INDEX IF NOT EXISTS idx_members_gym ON members(gym_id);
     CREATE INDEX IF NOT EXISTS idx_subscriptions_member ON subscriptions(gym_id, member_id, end_date);
     CREATE INDEX IF NOT EXISTS idx_checkins_occupancy ON checkins(gym_id, checked_in_at);
@@ -544,6 +661,21 @@ export function createDatabase(
   if (!userColumns.some((column) => column.name === 'status')) {
     db.exec(`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'
       CHECK (status IN ('active', 'inactive'))`);
+  }
+  if (!userColumns.some((column) => column.name === 'phone')) {
+    db.exec("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
+  }
+  const memberColumns = db.prepare('PRAGMA table_info(members)').all();
+  if (!memberColumns.some((column) => column.name === 'referred_by_member_id')) {
+    db.exec('ALTER TABLE members ADD COLUMN referred_by_member_id TEXT');
+  }
+  const saleColumns = db.prepare('PRAGMA table_info(store_sales)').all();
+  if (!saleColumns.some((column) => column.name === 'paid_amount')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN paid_amount REAL NOT NULL DEFAULT 0');
+    db.exec('UPDATE store_sales SET paid_amount = total');
+  }
+  if (!saleColumns.some((column) => column.name === 'remaining_amount')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN remaining_amount REAL NOT NULL DEFAULT 0');
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_workout_exercises_gym_id
     ON workout_exercises(gym_id, id)`);
