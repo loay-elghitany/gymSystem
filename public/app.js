@@ -509,18 +509,24 @@ function reportSummary(reports) {
 async function renderOwner() {
   const today = new Date().toISOString().slice(0, 10);
   const firstOfMonth = `${today.slice(0, 7)}-01`;
-  const [members, plans, staff, reports, qr] = await Promise.all([
+  const [members, plans, staff, reports, qr, staffAttendance] = await Promise.all([
     api("/api/members"), api("/api/plans"), api("/api/users"),
-    api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`), api("/api/reception/qr")
+    api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`), api("/api/reception/qr"),
+    api("/api/staff/attendance")
   ]);
   const trainers = staff.users.filter((item) => item.role === "trainer");
   const staffTable = table(staff.users.filter((item) => item.role !== "owner"),
-    ["الموظف", "الهاتف", "الدور", "الحالة", "إجراءات"],
+    [localeText("الموظف", language), localeText("الهاتف", language), localeText("الدور", language),
+      localeText("نسبة العمولة", language), localeText("الحالة", language), localeText("إجراءات", language)],
     (item) => `<tr><td>${esc(item.name)}<small class="table-subtitle">${esc(item.username)}</small></td>
-      <td>${esc(item.phone || "—")}</td><td>${ar.roles[item.role]}</td>
+      <td>${esc(item.phone || "—")}</td><td>${localeText(item.role, language)}</td>
+      <td>${number(item.commission_rate)}%</td>
       <td><span class="badge ${item.status === "active" ? "" : "off"}">${item.status === "active" ? "نشط" : "موقوف"}</span></td>
       <td><div class="actions"><button class="button small secondary" data-staff-name="${esc(item.id)}"
-        data-username="${esc(item.username)}" data-phone="${esc(item.phone || "")}">${localeText("تعديل الحساب", language)}</button>
+        data-name="${esc(item.name)}" data-username="${esc(item.username)}" data-phone="${esc(item.phone || "")}"
+        data-role="${esc(item.role)}" data-base-salary="${item.base_salary}"
+        data-commission-rate="${item.commission_rate}" data-pay-cycle="${esc(item.pay_cycle)}"
+        data-bonus-rules="${esc(item.bonus_rules)}">${localeText("تعديل الحساب", language)}</button>
       <button class="button small ${item.status === "active" ? "danger" : ""}" data-staff-status="${esc(item.id)}" data-status="${item.status === "active" ? "inactive" : "active"}">
       ${item.status === "active" ? "إيقاف" : "تفعيل"}</button></div></td></tr>`);
   const businessModules = await renderOwnerModules();
@@ -595,7 +601,8 @@ async function renderOwner() {
     </section>
     <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-staff" hidden>
       <div class="grid owner-panel-grid">${card("إضافة موظف", staffForm + `<hr>${staffTable}`, "span-6")}
-        <div class="span-6 owner-staff-modules">${businessModules.people}</div></div>
+        <div class="span-6 owner-staff-modules">${businessModules.people}</div>
+        ${card("سجل حضور الموظفين", staffAttendanceTable(staffAttendance.attendance), "span-12")}</div>
     </section>
     <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-settings" hidden>
       <div class="grid owner-panel-grid">
@@ -634,8 +641,9 @@ function memberForm(plans, trainers, members = []) {
 }
 
 async function renderReception() {
-  const [qr, members, renewals] = await Promise.all([
-    api("/api/reception/qr"), api("/api/members"), api("/api/renewals")
+  const [qr, members, renewals, staffAttendance] = await Promise.all([
+    api("/api/reception/qr"), api("/api/members"), api("/api/renewals"),
+    api("/api/staff/attendance")
   ]);
   const plans = (await api("/api/plans")).plans;
   const [storeModule, leaveModule, reminders] = await Promise.all([
@@ -663,6 +671,9 @@ async function renderReception() {
       (member) => `<tr><td>${esc(member.name)}</td><td>${formatDate(member.subscription.end_date)}</td>
         <td>${sessionSummary(member.subscription)}</td><td><button type="button" class="button secondary small" data-renew="${esc(member.id)}">${localeText("تجديد", language)}</button></td></tr>`), "span-6")}
     ${card("شكاوى المتدربين", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
+    ${card("تسجيل حضور الموظف عبر QR", `<button type="button" class="button" id="scan-qr">${localeText(
+      "مسح QR لتسجيل الحضور أو الانصراف", language)}</button><div id="member-checkin-result" aria-live="polite"></div>`, "span-6")}
+    ${card("سجل حضور الموظفين", staffAttendanceTable(staffAttendance.attendance), "span-12")}
     <div class="span-12 workspace" data-tab-root="reception-tools">
       <nav class="workspace-tabs" role="tablist" aria-label="${localeText("أدوات الاستقبال", language)}">
         <button class="workspace-tab active" role="tab" aria-selected="true" data-tab="reception-store">${localeText("المتجر ونقطة البيع", language)}</button>
@@ -672,7 +683,14 @@ async function renderReception() {
       <section class="workspace-panel active" role="tabpanel" data-tab-panel="reception-store">${storeModule}</section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="reception-reminders" hidden>${reminders}</section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="reception-leave" hidden>${leaveModule}</section>
-    </div>`;
+    </div>
+    <dialog class="camera-modal" id="camera-modal">
+      <div class="drawer-header"><div><span class="eyebrow">${localeText("تسجيل الحضور", language)}</span>
+        <h2>${localeText("امسح رمز الاستقبال", language)}</h2></div>
+        <button id="stop-camera" type="button" class="button secondary small">${localeText("إغلاق", language)}</button></div>
+      <div id="camera-wrap"><div id="camera-reader" class="camera"></div></div>
+      <button id="manual-qr" class="button secondary" type="button">${localeText("إدخال الرمز يدويًا", language)}</button>
+    </dialog>`;
 }
 
 function cartLine(products) {
@@ -698,9 +716,9 @@ function memberStoreLine(products) {
 }
 
 async function renderStoreModule() {
-  const [inventory, sales, members, suppliers, purchases] = await Promise.all([
+  const [inventory, sales, members, suppliers, purchases, trainers] = await Promise.all([
     api("/api/store/products"), api("/api/store/sales"), api("/api/members"),
-    api("/api/suppliers"), api("/api/supplier-purchases")
+    api("/api/suppliers"), api("/api/supplier-purchases"), api("/api/store/trainers")
   ]);
   const products = inventory.products;
   const inventoryTable = table(products, [
@@ -716,29 +734,34 @@ async function renderStoreModule() {
       data-threshold="${product.low_stock_threshold}">${localeText("تعديل", language)}</button></td></tr>`);
   const salesTable = table(sales.sales, [
     localeText("التاريخ", language), localeText("العميل", language), localeText("طريقة الدفع", language),
-    localeText("الإجمالي", language), localeText("المنتجات", language), localeText("الإيصال", language)
+    localeText("الإجمالي بعد الخصم", language), localeText("المنتجات", language), localeText("الإيصال", language)
   ], (sale) => `<tr><td>${new Date(sale.created_at.replace(" ", "T") + "Z").toLocaleString(language === "ar" ? "ar-EG" : "en-GB")}</td>
-    <td>${esc(sale.member_name || localeText("عميل مباشر", language))}</td>
-    <td>${esc(localeText(sale.payment_method, language))}</td><td>${money(sale.total)}</td>
+    <td>${esc(sale.member_name || sale.buyer_staff_name || localeText("عميل مباشر", language))}</td>
+    <td>${esc(localeText(sale.payment_method, language))}</td><td>${money(sale.total)}
+      ${sale.discount_amount ? `<small class="table-subtitle">${localeText("الخصم", language)}: ${money(sale.discount_amount)}</small>` : ""}</td>
     <td>${sale.items.map((item) => `${esc(localized(item, "name"))} × ${number(item.quantity)}`).join("، ")}</td>
     <td><button type="button" class="button secondary small" data-sale-receipt="${esc(JSON.stringify(sale))}">${localeText("عرض", language)}</button></td></tr>`);
   const supplierOptions = suppliers.suppliers.map((supplier) =>
     `<option value="${esc(supplier.id)}">${esc(supplier.name)}</option>`).join("");
   const supplierTable = table(suppliers.suppliers, [
-    localeText("المورد", language), localeText("الهاتف", language), localeText("الرصيد", language),
-    localeText("إجراء", language)
+    localeText("المورد", language), localeText("الهاتف", language),
+    localeText("رصيد حساب المورد", language), localeText("إجراء", language)
   ], (supplier) => `<tr><td>${esc(supplier.name)}</td><td>${esc(supplier.phone || "—")}</td>
-    <td>${money(supplier.balance)}</td><td><button type="button" class="button secondary small"
+    <td><div class="supplier-balance"><strong>${money(Math.abs(supplier.balance))}</strong><span class="badge ${supplier.balance_status === "debtor" ? "off" : ""}">
+      ${localeText(supplier.balance_status, language)}</span></div><small class="table-subtitle">${
+        supplier.balance_status === "debtor" ? localeText("مستحق للمورد", language) :
+          supplier.balance_status === "creditor" ? localeText("رصيد دائن لدى المورد", language) :
+            localeText("حساب مسدد", language)}</small></td>
+    <td><div class="actions"><button type="button" class="button secondary small"
       data-supplier-edit="${esc(supplier.id)}" data-name="${esc(supplier.name)}"
       data-phone="${esc(supplier.phone || "")}" data-notes="${esc(supplier.notes || "")}">
-      ${localeText("تعديل", language)}</button></td></tr>`);
+      ${localeText("تعديل", language)}</button><button type="button" class="button small"
+      data-supplier-account-pay="${esc(supplier.id)}">${localeText("تسجيل دفعة للحساب", language)}</button></div></td></tr>`);
   const purchaseTable = table(purchases.purchases, [
     localeText("المورد", language), localeText("الإجمالي", language),
-    localeText("المدفوع", language), localeText("المتبقي", language), localeText("إجراء", language)
+    localeText("المدفوع", language), localeText("المتبقي", language)
   ], (purchase) => `<tr><td>${esc(purchase.supplier_name)}</td><td>${money(purchase.total_amount)}</td>
-    <td>${money(purchase.paid_amount)}</td><td>${money(purchase.remaining_amount)}</td>
-    <td>${purchase.remaining_amount > 0 ? `<button type="button" class="button small secondary"
-      data-supplier-pay="${esc(purchase.id)}" data-remaining="${purchase.remaining_amount}">${localeText("تسجيل دفعة", language)}</button>` : "—"}</td></tr>`);
+    <td>${money(purchase.paid_amount)}</td><td>${money(purchase.remaining_amount)}</td></tr>`);
   return `<div class="store-module">
     ${card("إضافة منتج للمتجر", `<form id="store-product-form" class="form-grid">
       <label class="field">${localeText("الاسم بالعربية", language)}<input name="name_ar" required></label>
@@ -761,12 +784,24 @@ async function renderStoreModule() {
           <option value="">${localeText("عميل مباشر", language)}</option>
           ${members.members.map((member) => `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join("")}
         </select></label>
+        <label class="field">${localeText("ربط بموظف مشتري (اختياري)", language)}<select name="buyer_staff_id">
+          <option value="">${localeText("لا يوجد", language)}</option>
+          ${trainers.trainers.map((trainer) => `<option value="${esc(trainer.id)}">${esc(trainer.name)}</option>`).join("")}
+        </select></label>
+        <label class="field">${localeText("المدرب صاحب البيع (للعمولة)", language)}<select name="salesperson_id">
+          <option value="">${localeText("لا يوجد", language)}</option>
+          ${trainers.trainers.map((trainer) => `<option value="${esc(trainer.id)}">${esc(trainer.name)}</option>`).join("")}
+        </select></label>
         <label class="field">${localeText("طريقة الدفع", language)}<select name="payment_method">
           <option value="cash">${localeText("نقدًا", language)}</option>
           <option value="instapay_transfer">${localeText("تحويل إنستا باي", language)}</option>
           <option value="card">${localeText("بطاقة", language)}</option></select></label>
         <label class="field">${localeText("المبلغ المدفوع", language)}<input name="paid_amount" type="number" min="0" step="0.01"></label>
         <label class="field">${localeText("موعد استحقاق المتبقي", language)}<input name="due_date" type="date"></label>
+        <label class="field">${localeText("نسبة الخصم", language)} (%)<input name="discount_percent"
+          type="number" min="0" max="100" step="0.01"></label>
+        <label class="field">${localeText("قيمة الخصم", language)}<input name="discount_amount"
+          type="number" min="0" step="0.01"></label>
       </div>
       <label class="template-save-toggle"><input type="checkbox" name="apply_referral_credit" value="true">
         ${localeText("استخدام رصيد الإحالة المتاح", language)}</label>
@@ -786,7 +821,6 @@ async function renderStoreModule() {
         `<option value="${esc(product.id)}">${esc(localized(product, "name"))}</option>`).join("")}</select></label>
       <label class="field">${localeText("الكمية", language)}<input name="quantity" type="number" min="1" value="1" required></label>
       <label class="field">${localeText("تكلفة الوحدة", language)}<input name="unit_cost" type="number" min="0" step="0.01" required></label>
-      <label class="field">${localeText("المدفوع", language)}<input name="paid_amount" type="number" min="0" step="0.01" value="0"></label>
       <label class="field">${localeText("ملاحظات", language)}<input name="notes"></label>
       <button class="button" ${suppliers.suppliers.length ? "" : "disabled"}>${localeText("حفظ الفاتورة", language)}</button>
     </form>${purchaseTable}`, "span-6")}
@@ -977,11 +1011,44 @@ function bindWorkspaceTabs() {
   });
 }
 
+function staffAttendanceTable(attendance) {
+  return table(attendance, [
+    localeText("الموظف", language), localeText("الدور", language),
+    localeText("وقت الدخول", language), localeText("وقت الخروج", language),
+    localeText("الحالة", language)
+  ], (item) => {
+    const formatTimestamp = (value) => value
+      ? new Date(`${value.replace(" ", "T")}Z`).toLocaleString(language === "ar" ? "ar-EG" : "en-GB")
+      : "—";
+    return `<tr><td>${esc(item.staff_name)}</td><td>${localeText(item.staff_role, language)}</td>
+      <td>${formatTimestamp(item.checked_in_at)}</td><td>${formatTimestamp(item.checked_out_at)}</td>
+      <td><span class="badge ${item.checked_out_at ? "off" : ""}">${localeText(
+        item.checked_out_at ? "غادر" : "داخل الجيم", language)}</span></td></tr>`;
+  });
+}
+
+function trainerStore(products) {
+  const availableProducts = products.filter((product) => product.stock_quantity > 0);
+  return card("متجر الجيم للموظفين", products.length ? `<form id="trainer-store-form" class="form-grid">
+    <label class="field">${localeText("المنتج", language)}<select name="product_id" required>
+      ${products.map((product) => `<option value="${esc(product.id)}" ${product.stock_quantity < 1 ? "disabled" : ""}>
+        ${esc(localized(product, "name"))} · ${money(product.selling_price)} ·
+        ${localeText("المتوفر", language)} ${number(product.stock_quantity)}</option>`).join("")}</select></label>
+    <label class="field">${localeText("الكمية", language)}<input name="quantity" type="number" min="1" value="1" required></label>
+    <label class="field">${localeText("المبلغ المدفوع", language)} (${localeText("اختياري", language)})
+      <input name="paid_amount" type="number" min="0" step="0.01"></label>
+    <label class="template-save-toggle"><input type="checkbox" name="buy_on_credit">
+      ${localeText("تسجيل المتبقي كدين", language)}</label>
+    <button class="button" ${availableProducts.length ? "" : "disabled"}>${localeText("شراء", language)}</button>
+  </form>` : `<div class="empty">${localeText("لا توجد منتجات متاحة", language)}</div>`, "span-12");
+}
+
 async function renderTrainer() {
-  const [members, exercises, templates, foods, leavePanel] = await Promise.all([
+  const [members, exercises, templates, foods, leavePanel, attendance, inventory] = await Promise.all([
     api("/api/members"), api("/api/exercises"), api("/api/workout-templates"), api("/api/foods"),
-    renderStaffLeaveModule()
+    renderStaffLeaveModule(), api("/api/staff/attendance"), api("/api/store/products")
   ]);
+  const openAttendance = attendance.attendance.find((item) => !item.checked_out_at);
   const memberOptions = members.members.map((member) =>
     `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join("");
   const templateOptions = templates.templates.map((template) =>
@@ -996,7 +1063,9 @@ async function renderTrainer() {
         <button type="button" class="workspace-tab active" role="tab" aria-selected="true" data-tab="trainer-members">${localeText("المتدربون", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-builder">${localeText("باني الخطط والقوالب", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-libraries">${localeText("المكتبات", language)}</button>
+        <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-store">${localeText("المتجر", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-leave">${localeText("الإجازات", language)}</button>
+        <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-attendance">${localeText("حضور الموظفين", language)}</button>
       </nav>
       <section class="workspace-panel active" role="tabpanel" data-tab-panel="trainer-members">
         ${card("المتدربون المسندون إليك", `<label class="field member-search-label">${localeText("بحث بالاسم أو اسم المستخدم", language)}
@@ -1095,7 +1164,26 @@ async function renderTrainer() {
         </div>
       </section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="trainer-leave" hidden>${leavePanel}</section>
+      <section class="workspace-panel" role="tabpanel" data-tab-panel="trainer-store" hidden>
+        ${trainerStore(inventory.products)}
+      </section>
+      <section class="workspace-panel" role="tabpanel" data-tab-panel="trainer-attendance" hidden>
+        ${card("تسجيل حضور الموظف عبر QR", `<p>${localeText(openAttendance
+          ? "حالة الحضور: داخل الجيم" : "حالة الحضور: غير مسجل دخول", language)}</p>
+          <button type="button" class="button" id="scan-qr">${localeText(openAttendance
+            ? "مسح QR لتسجيل الخروج" : "مسح QR لتسجيل الدخول", language)}</button>
+          <div id="member-checkin-result" aria-live="polite"></div>`, "span-6")}
+        ${card("سجل حضوري", staffAttendanceTable(attendance.attendance), "span-12")}
+      </section>
     </div>
+    <dialog class="camera-modal" id="camera-modal">
+      <div class="drawer-header"><div><span class="eyebrow">${localeText("تسجيل الحضور", language)}</span>
+        <h2>${localeText("امسح رمز الاستقبال", language)}</h2></div>
+        <button id="stop-camera" type="button" class="button secondary small">${localeText("إغلاق", language)}</button></div>
+      <div id="camera-wrap"><div id="camera-reader" class="camera"></div>
+        <p class="hint">${localeText("وجّه الكاميرا إلى رمز الاستقبال", language)}</p></div>
+      <button id="manual-qr" class="button secondary" type="button">${localeText("إدخال الرمز يدويًا", language)}</button>
+    </dialog>
     <dialog class="member-drawer" id="trainer-member-drawer">
       <div class="drawer-header"><div><span class="eyebrow">${localeText("ملف المتدرب", language)}</span><h2 id="trainer-drawer-title"></h2></div>
         <button type="button" class="button secondary small" data-close-drawer aria-label="${localeText("إغلاق", language)}">×</button></div>
@@ -1166,7 +1254,7 @@ async function renderMember() {
       <form class="debt-payment-form" data-debt-payment="${esc(debt.id)}">
         <label class="field">${localeText("تسديد مبلغ", language)}<input name="amount" type="number" min="0.01"
           max="${debt.remaining_amount}" step="0.01" required></label>
-        <button class="button small">${localeText("تسجيل الدفعة", language)}</button></form>
+        <button type="submit" class="button small" data-debt-payment-submit>${localeText("تسجيل الدفعة", language)}</button></form>
     </article>`).join("") : `<div class="empty">${localeText("لا توجد مبالغ مستحقة", language)}</div>`;
   const storeContent = products.products.length ? `
     <form id="member-store-form">
@@ -1333,10 +1421,14 @@ function receiptMarkup(receipt) {
       new Date().toLocaleString(language === "ar" ? "ar-EG" : "en-GB");
     return `<section class="receipt-paper"><span class="eyebrow">${localeText("ملخص الدفع", language)}</span>
       <h2>${isSale ? localeText("إيصال بيع المتجر", language) : localeText("إيصال تجديد الاشتراك", language)}</h2>
-      <p>${esc(isSale ? details.member_name || localeText("عميل مباشر", language) : details.member_name || "")}</p>
+      <p>${esc(isSale ? details.member_name || details.buyer_staff_name ||
+        localeText("عميل مباشر", language) : details.member_name || "")}</p>
       <small>${esc(date)}</small>
       <div class="table-wrap"><table><thead><tr><th>${localeText("البند", language)}</th><th>${localeText("الكمية", language)}</th>
         <th>${localeText("السعر", language)}</th><th>${localeText("الإجمالي", language)}</th></tr></thead><tbody>${lines}</tbody></table></div>
+      ${isSale && details.discount_amount ? `<div class="receipt-total"><span>${localeText("الإجمالي قبل الخصم", language)}</span>
+        <strong>${money(details.subtotal)}</strong></div><div class="receipt-total"><span>${localeText("الخصم", language)}</span>
+        <strong>−${money(details.discount_amount)}</strong></div>` : ""}
       <div class="receipt-total"><span>${localeText("الإجمالي", language)}</span><strong>${money(total)}</strong></div>
       <p class="hint">${localeText("طريقة الدفع", language)}: ${localeText(isSale ? details.payment_method : "cash", language)}</p>
     </section>`;
@@ -1484,6 +1576,10 @@ function bindForms() {
     const body = { items, payment_method: data.payment_method,
       apply_referral_credit: form.elements.namedItem("apply_referral_credit").checked };
     if (data.member_id) body.member_id = data.member_id;
+    if (data.buyer_staff_id) body.buyer_staff_id = data.buyer_staff_id;
+    if (data.salesperson_id) body.salesperson_id = data.salesperson_id;
+    if (data.discount_percent !== "") body.discount_percent = Number(data.discount_percent);
+    if (data.discount_amount !== "") body.discount_amount = Number(data.discount_amount);
     if (data.paid_amount !== "") body.paid_amount = Number(data.paid_amount);
     if (data.due_date) body.due_date = data.due_date;
     try {
@@ -1525,6 +1621,24 @@ function bindForms() {
         ? "تمت إضافة المتبقي إلى الديون" : "تم إرسال طلب المتجر بنجاح", language));
     } catch (error) { toast(error.message, true); }
   });
+  document.querySelector("#trainer-store-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    const body = {
+      items: [{ product_id: data.product_id, quantity: Number(data.quantity) }],
+      ...(form.elements.namedItem("buy_on_credit").checked
+        ? { paid_amount: 0 }
+        : data.paid_amount !== "" ? { paid_amount: Number(data.paid_amount) } : {})
+    };
+    try {
+      const { sale } = await api("/api/store/orders", { method: "POST", body });
+      await renderDashboard();
+      document.querySelector('[data-tab="trainer-store"]')?.click();
+      toast(localeText(sale.remaining_amount > 0
+        ? "تم تسجيل المبلغ المتبقي كدين" : "تم تسجيل الشراء بنجاح", language));
+    } catch (error) { toast(error.message, true); }
+  });
   document.querySelector("#supplier-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
@@ -1546,22 +1660,32 @@ function bindForms() {
     const data = Object.fromEntries(new FormData(event.currentTarget));
     data.quantity = Number(data.quantity);
     data.unit_cost = Number(data.unit_cost);
-    data.paid_amount = Number(data.paid_amount || 0);
     await submitForm(() => api("/api/supplier-purchases", {
       method: "POST", body: { ...data, items: [{ product_id: data.product_id,
         quantity: data.quantity, unit_cost: data.unit_cost }] }
     }));
   });
-  document.querySelectorAll("[data-supplier-pay]").forEach((button) => button.addEventListener("click", async () => {
-    const amount = prompt(localeText("مبلغ الدفعة", language), button.dataset.remaining);
+  document.querySelectorAll("[data-supplier-account-pay]").forEach((button) => button.addEventListener("click", async () => {
+    const amount = prompt(localeText("مبلغ الدفعة للحساب", language));
     if (amount === null) return;
-    await submitForm(() => api(`/api/supplier-purchases/${encodeURIComponent(button.dataset.supplierPay)}/payments`, {
-      method: "POST", body: { amount: Number(amount) }
-    }));
+    try {
+      await api(`/api/suppliers/${encodeURIComponent(button.dataset.supplierAccountPay)}/payments`, {
+        method: "POST", body: { amount: Number(amount) }
+      });
+      await renderDashboard();
+      document.querySelector(`[data-tab="${currentUser.role === "owner" ? "owner-store" : "reception-store"}"]`)?.click();
+      toast(ar.messages.success);
+    } catch (error) { toast(error.message, true); }
   }));
   document.querySelectorAll(".debt-payment-form").forEach((form) => form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const amount = Number(new FormData(form).get("amount"));
+    if (!event.isTrusted || !event.submitter?.matches("[data-debt-payment-submit]")) return;
+    const input = form.elements.namedItem("amount");
+    const amount = Number(input.value);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > Number(input.max)) {
+      toast(localeText("يرجى إدخال مبلغ صحيح لا يتجاوز الرصيد المتبقي", language), true);
+      return;
+    }
     await submitForm(() => api(`/api/debts/${encodeURIComponent(form.dataset.debtPayment)}/payments`, {
       method: "POST", body: { amount }
     }));
@@ -1950,16 +2074,34 @@ function bindForms() {
     } catch (error) { toast(error.message, true); }
   }));
   document.querySelectorAll("[data-staff-name]").forEach((button) => button.addEventListener("click", async () => {
-    const name = prompt("اكتب الاسم الجديد:");
-    if (!name) return;
+    const name = prompt(localeText("الاسم", language), button.dataset.name);
+    if (name === null || !name.trim()) return;
     const username = prompt(localeText("اسم المستخدم", language), button.dataset.username);
     if (username === null) return;
     const phone = prompt(localeText("الهاتف", language), button.dataset.phone);
     if (phone === null) return;
+    const role = prompt(localeText("الدور الوظيفي (trainer أو receptionist)", language), button.dataset.role);
+    if (role === null) return;
+    if (!["trainer", "receptionist"].includes(role)) {
+      toast(localeText("الدور الوظيفي غير صحيح", language), true);
+      return;
+    }
+    const baseSalary = prompt(localeText("الراتب الأساسي", language), button.dataset.baseSalary);
+    if (baseSalary === null) return;
+    const commissionRate = prompt(localeText("نسبة العمولة", language), button.dataset.commissionRate);
+    if (commissionRate === null) return;
+    const payCycle = prompt(localeText("دورة الدفع (monthly أو biweekly أو weekly)", language), button.dataset.payCycle);
+    if (payCycle === null) return;
+    const bonusRules = prompt(localeText("قواعد المكافآت", language), button.dataset.bonusRules);
+    if (bonusRules === null) return;
     const password = prompt(localeText("كلمة مرور جديدة (اتركها فارغة دون تغيير)", language));
     try {
       await api(`/api/users/${encodeURIComponent(button.dataset.staffName)}`, {
-        method: "PATCH", body: { name, username, phone, ...(password ? { password } : {}) }
+        method: "PATCH", body: {
+          name, username, phone, role, base_salary: Number(baseSalary),
+          commission_rate: Number(commissionRate), pay_cycle: payCycle, bonus_rules: bonusRules,
+          ...(password ? { password } : {})
+        }
       });
       await renderDashboard();
       toast(ar.messages.success);
@@ -2619,8 +2761,21 @@ async function submitQrCode(value) {
     if (qrToken.startsWith("http://") || qrToken.startsWith("https://")) {
       qrToken = new URL(qrToken).searchParams.get("token");
     }
+    if (currentUser.role === "trainer" || currentUser.role === "receptionist") {
+      const response = await api("/api/staff/attendance/scan", {
+        method: "POST", body: { qr_token: qrToken }
+      });
+      if (result) result.innerHTML = `<div class="notice">${localeText(
+        response.action === "check_in" ? "تم تسجيل دخول الموظف" : "تم تسجيل خروج الموظف", language)}</div>`;
+      toast(localeText("تم تسجيل الحضور بنجاح", language));
+      await renderDashboard();
+      if (currentUser.role === "trainer") {
+        document.querySelector('[data-tab="trainer-attendance"]')?.click();
+      }
+      return;
+    }
     const response = await api("/api/check-in", { method: "POST", body: { qr_token: qrToken } });
-    result.innerHTML = `<div class="notice">✅ ${esc(response.member_name)} — ${localeText("تم قبول الحضور", language)}.
+    if (result) result.innerHTML = `<div class="notice">✅ ${esc(response.member_name)} — ${localeText("تم قبول الحضور", language)}.
       ${esc(localeText(response.plan_name, language))} | ${sessionSummary(response)} | ${localeText("الانتهاء:", language)} ${formatDate(response.expiry_date)}</div>`;
     toast(ar.messages.approved);
     dashboard = await api("/api/dashboard");
@@ -2630,7 +2785,7 @@ async function submitQrCode(value) {
     if (attendanceList) attendanceList.innerHTML = attendanceRows(attendance.checkins);
   } catch (error) {
     const detail = error.data || {};
-    result.innerHTML = `<div class="notice error">❌ ${esc(localeText(detail.reason || error.message, language))}</div>`;
+    if (result) result.innerHTML = `<div class="notice error">❌ ${esc(localeText(detail.reason || error.message, language))}</div>`;
     toast(detail.reason || error.message, true);
   }
 }

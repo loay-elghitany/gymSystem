@@ -24,6 +24,10 @@ test('locale resources provide instant language direction and essential role lab
   assert.equal(localeText('إضافة منتج للسلة', 'en'), 'Add product to cart');
   assert.equal(localeText('مكملات', 'en'), 'Supplements');
   assert.equal(localeText('إيصال بيع المتجر', 'en'), 'Store sale receipt');
+  assert.equal(localeText('debtor', 'en'), 'Debtor (gym owes supplier)');
+  assert.equal(localeText('creditor', 'ar'), 'دائن لدى المورد');
+  assert.equal(localeText('الإجمالي بعد الخصم', 'en'), 'Net total');
+  assert.equal(localeText('حضور الموظفين', 'en'), 'Staff attendance');
   assert.equal(localeText('لنجهّز مساحة ناديك', 'en'), "Let's set up your gym");
   assert.equal(localeText('خصوصية كل نادٍ محفوظة. تجربة واحدة، فريق كامل.', 'en'),
     "Every gym's data stays private. One experience for your whole team.");

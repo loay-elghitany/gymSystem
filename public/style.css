@@ -85,6 +85,7 @@ th, td { padding: 12px 10px; text-align: start; border-bottom: 1px solid var(--b
 th { color: var(--muted); font-weight: 700; }
 .badge { display: inline-block; border-radius: 99px; padding: 3px 9px; font-size: 12px; background: #e9f5ef; color: #14613d; }
 .badge.off { color: #9c2735; background: #fff0f1; }
+.supplier-balance { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .notice { border-radius: 10px; margin: 12px 0; padding: 12px 14px; background: #eef5f2; color: #145746; }
 .notice.error { background: #fff0f1; color: #9c2735; }
 .empty { padding: 20px 10px; color: var(--muted); text-align: center; }

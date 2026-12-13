@@ -114,6 +114,14 @@ export function createDatabase(
       FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
       FOREIGN KEY (gym_id, subscription_id) REFERENCES subscriptions(gym_id, id)
     );
+    CREATE TABLE IF NOT EXISTS staff_attendance (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      staff_id TEXT NOT NULL,
+      checked_in_at TEXT NOT NULL DEFAULT (datetime('now')),
+      checked_out_at TEXT,
+      FOREIGN KEY (gym_id, staff_id) REFERENCES users(gym_id, id)
+    );
     CREATE TABLE IF NOT EXISTS checkins (
       id TEXT PRIMARY KEY,
       gym_id TEXT NOT NULL REFERENCES gyms(id),
@@ -322,13 +330,20 @@ export function createDatabase(
       gym_id TEXT NOT NULL REFERENCES gyms(id),
       member_id TEXT,
       created_by TEXT NOT NULL,
+      buyer_staff_id TEXT,
+      salesperson_id TEXT,
       payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'instapay_transfer', 'card')),
       total REAL NOT NULL CHECK (total >= 0),
+      subtotal REAL NOT NULL DEFAULT 0 CHECK (subtotal >= 0),
+      discount_amount REAL NOT NULL DEFAULT 0 CHECK (discount_amount >= 0),
+      discount_percent REAL NOT NULL DEFAULT 0 CHECK (discount_percent >= 0 AND discount_percent <= 100),
       paid_amount REAL NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
       remaining_amount REAL NOT NULL DEFAULT 0 CHECK (remaining_amount >= 0),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE (gym_id, id),
       FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, buyer_staff_id) REFERENCES users(gym_id, id),
+      FOREIGN KEY (gym_id, salesperson_id) REFERENCES users(gym_id, id),
       FOREIGN KEY (gym_id, created_by) REFERENCES users(gym_id, id)
     );
     CREATE TABLE IF NOT EXISTS store_sale_items (
@@ -456,7 +471,7 @@ export function createDatabase(
     CREATE TABLE IF NOT EXISTS supplier_payments (
       id TEXT PRIMARY KEY,
       gym_id TEXT NOT NULL REFERENCES gyms(id),
-      supplier_purchase_id TEXT NOT NULL,
+      supplier_purchase_id TEXT,
       supplier_id TEXT NOT NULL,
       amount REAL NOT NULL CHECK (amount > 0),
       note TEXT NOT NULL DEFAULT '',
@@ -542,6 +557,10 @@ export function createDatabase(
     CREATE INDEX IF NOT EXISTS idx_workout_logs_member ON workout_logs(gym_id, member_id, session_date);
     CREATE INDEX IF NOT EXISTS idx_store_products_stock ON store_products(gym_id, stock_quantity);
     CREATE INDEX IF NOT EXISTS idx_store_sales_date ON store_sales(gym_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_attendance_open
+      ON staff_attendance(gym_id, staff_id) WHERE checked_out_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_staff_attendance_log
+      ON staff_attendance(gym_id, checked_in_at);
     CREATE INDEX IF NOT EXISTS idx_leave_requests_staff ON leave_requests(gym_id, staff_id, start_date);
     CREATE INDEX IF NOT EXISTS idx_payroll_adjustments_month ON payroll_adjustments(gym_id, payroll_month, staff_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_date ON operating_expenses(gym_id, expense_date);
@@ -670,12 +689,48 @@ export function createDatabase(
     db.exec('ALTER TABLE members ADD COLUMN referred_by_member_id TEXT');
   }
   const saleColumns = db.prepare('PRAGMA table_info(store_sales)').all();
+  if (!saleColumns.some((column) => column.name === 'subtotal')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN subtotal REAL NOT NULL DEFAULT 0');
+    db.exec('UPDATE store_sales SET subtotal = total');
+  }
+  if (!saleColumns.some((column) => column.name === 'discount_amount')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0');
+  }
+  if (!saleColumns.some((column) => column.name === 'discount_percent')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN discount_percent REAL NOT NULL DEFAULT 0');
+  }
+  if (!saleColumns.some((column) => column.name === 'buyer_staff_id')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN buyer_staff_id TEXT');
+  }
+  if (!saleColumns.some((column) => column.name === 'salesperson_id')) {
+    db.exec('ALTER TABLE store_sales ADD COLUMN salesperson_id TEXT');
+  }
   if (!saleColumns.some((column) => column.name === 'paid_amount')) {
     db.exec('ALTER TABLE store_sales ADD COLUMN paid_amount REAL NOT NULL DEFAULT 0');
     db.exec('UPDATE store_sales SET paid_amount = total');
   }
   if (!saleColumns.some((column) => column.name === 'remaining_amount')) {
     db.exec('ALTER TABLE store_sales ADD COLUMN remaining_amount REAL NOT NULL DEFAULT 0');
+  }
+  const supplierPaymentColumns = db.prepare('PRAGMA table_info(supplier_payments)').all();
+  if (supplierPaymentColumns.find((column) => column.name === 'supplier_purchase_id')?.notnull) {
+    db.exec(`CREATE TABLE supplier_payments_migrated (
+        id TEXT PRIMARY KEY,
+        gym_id TEXT NOT NULL REFERENCES gyms(id),
+        supplier_purchase_id TEXT,
+        supplier_id TEXT NOT NULL,
+        amount REAL NOT NULL CHECK (amount > 0),
+        note TEXT NOT NULL DEFAULT '',
+        paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (gym_id, supplier_purchase_id) REFERENCES supplier_purchases(gym_id, id),
+        FOREIGN KEY (gym_id, supplier_id) REFERENCES suppliers(gym_id, id)
+      );
+      INSERT INTO supplier_payments_migrated
+        (id, gym_id, supplier_purchase_id, supplier_id, amount, note, paid_at)
+        SELECT id, gym_id, supplier_purchase_id, supplier_id, amount, note, paid_at
+        FROM supplier_payments;
+      DROP TABLE supplier_payments;
+      ALTER TABLE supplier_payments_migrated RENAME TO supplier_payments;`);
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_workout_exercises_gym_id
     ON workout_exercises(gym_id, id)`);

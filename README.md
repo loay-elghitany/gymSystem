@@ -9,11 +9,12 @@ SQLite is the persistence layer. The global platform registry is `gyms`; gym-own
 - `gyms`: platform status, subscription dates/cycle/price, member quota, and the static reception QR token.
 - `users`, `members`: platform and gym users, role identities, trainer assignments.
 - `plans`, `subscriptions`, `payments`: unlimited, fixed-session, and weekly attendance packages; memberships and revenue records.
-- `checkins`, `checkin_attempts`: successful attendance and the reception's approval/rejection feed.
+- `checkins`, `checkin_attempts`, `staff_attendance`: member check-ins and tenant-scoped staff QR check-in/out logs.
 - `exercises`, `exercise_alternatives`, `workout_templates`, `workout_plans`, `workout_exercises`, `workout_logs`: bilingual exercise library, reusable templates, personalized workouts, and completed-set history.
 - `foods`, `nutrition_plans`, `nutrition_meals`, `nutrition_items`: bilingual food catalog, per-100-gram macro data, serving weights, meal plans, alternatives, and daily targets.
 - `complaints`: member feedback and owner/reception follow-up.
-- `store_products`, `store_sales`, `store_sale_items`: bilingual gym inventory, tenant-linked receipts, payment methods, and immutable sale-time cost snapshots.
+- `store_products`, `store_sales`, `store_sale_items`: bilingual inventory, net sales after invoice discounts, staff buyers/sales attribution, payment methods, and immutable sale-time cost snapshots.
+- `suppliers`, `supplier_purchases`, `supplier_payments`: supplier accounts with invoice allocations, account-wide payments, and debit/credit balances.
 - `staff_compensation`, `leave_requests`, `payroll_adjustments`, `payroll_payments`: compensation profiles, reviewed leave history, monthly adjustments, and paid payroll records.
 - `operating_expenses`, `subscription_freezes`: operating-cost ledger entries and freeze/resume history; payroll payments are also recorded as ledger expenses.
 
@@ -23,17 +24,18 @@ Authentication uses bearer tokens. Every protected route applies role checks; gy
 
 - Authentication: `POST /api/auth/login`, `GET /api/auth/me`
 - Platform admin: `GET/POST /api/admin/gyms`, `PATCH /api/admin/gyms/:id`
-- Dashboard and memberships: `GET /api/dashboard`, `GET/POST /api/plans`, `PATCH /api/plans/:id`, `GET/POST /api/members`, `PATCH /api/members/:id`, `POST /api/members/:id/subscriptions`, `GET /api/renewals`
+- Dashboard and memberships: `GET /api/dashboard`, `GET/POST /api/plans`, `PATCH /api/plans/:id`, `GET/POST /api/members`, `PATCH /api/members/:id`, `POST /api/members/:id/subscriptions`, `GET /api/renewals`, `GET /api/members/:id/debts`, `POST /api/debts/:id/payments`
 - Staff: `GET/POST /api/users`, `PATCH /api/users/:id`, `GET/POST /api/leaves`, owner review via `PATCH /api/leaves/:id`
-- Store and POS: `GET/POST /api/store/products`, `PATCH /api/store/products/:id`, `GET/POST /api/store/sales`
+- Store and POS: `GET/POST /api/store/products`, `PATCH /api/store/products/:id`, `GET/POST /api/store/sales`, trainer orders via `POST /api/store/orders`, and trainer lookup via `GET /api/store/trainers`
+- Suppliers: `GET/POST /api/suppliers`, `PATCH /api/suppliers/:id`, `POST /api/suppliers/:id/payments`, `GET/POST /api/supplier-purchases`
 - Payroll and expenses: `GET /api/payroll?month=YYYY-MM`, `POST /api/payroll/adjustments`, `POST /api/payroll/:staffId/pay`, `GET/POST /api/expenses`
 - Subscription freeze: `POST /api/members/:id/freeze`, `POST /api/members/:id/unfreeze`
-- Reception and attendance: `GET /api/reception/qr`, `POST /api/check-in`, `POST /api/reception/manual-check-in`, `GET /api/checkins/recent`, member-only `GET /api/checkins/mine`, `GET /api/occupancy`
+- Reception and attendance: `GET /api/reception/qr`, `POST /api/check-in`, `POST /api/reception/manual-check-in`, `POST /api/staff/attendance/scan`, `GET /api/staff/attendance`, `GET /api/checkins/recent`, member-only `GET /api/checkins/mine`, `GET /api/occupancy`
 - Training: `GET /api/exercise-catalog?q=...`, `POST /api/exercises/import`, `GET/POST/PATCH /api/exercises`, `GET/POST /api/workout-templates`, `POST /api/workout-templates/:id/apply`, `GET/POST /api/members/:id/workouts`, `PATCH /api/workouts/:id`, `POST /api/workouts/:id/exercises/:exerciseId/log`
 - Nutrition: `GET /api/foods/catalog?q=...`, `POST /api/foods/import`, `GET/POST /api/foods`, `GET/POST /api/members/:id/nutrition`, `PATCH /api/nutrition/:id`
 - Complaints and reporting: `GET/POST /api/complaints`, `PATCH /api/complaints/:id`, `GET /api/reports/financial?from=YYYY-MM-DD&to=YYYY-MM-DD`
 
-Role capabilities are enforced server-side. Super admins manage gym status, billing cycle, subscription fee/dates, and member quota in a tabbed platform workspace with quota/renewal alerts; its monthly-equivalent plan value is the sum of monthly fees plus annual fees divided by 12. Owners manage packages, members, staff compensation, leave approvals, monthly payroll, operating expenses, the store, and date-filtered financial reports with revenue/expense breakdowns, renewal rate, expiring members, CSV export, and print support in focused tabs. Reception can onboard/renew/freeze members, filter the member list, manage inventory and POS checkout, view the static QR and recent scan feed, and use manual check-in without bypassing attendance validation. Trainers can view and edit assigned members' workout/nutrition plans and completed logs, clone plans, and submit leave requests in their tabbed workspace. Store checkout locks inventory in a SQLite transaction and rejects insufficient stock; store revenue is reported separately from membership payments. Three gym-scoped starter workout templates are seeded idempotently for each trainer. Members get a compact occupancy/subscription/QR hero, workout/nutrition/support tabs, a camera dialog, persistent set-rest timer, and their own tenant-scoped attendance history.
+Role capabilities are enforced server-side. Super admins manage gym status, billing cycle, subscription fee/dates, and member quota in a tabbed platform workspace with quota/renewal alerts; its monthly-equivalent plan value is the sum of monthly fees plus annual fees divided by 12. Owners manage packages, members, staff roles and compensation, leave approvals, monthly payroll, operating expenses, supplier account settlements, the store, and date-filtered financial reports with net store revenue. Reception can onboard/renew/freeze members, manage inventory and POS discounts, attribute sales to trainers, view supplier balances, and record payments against supplier accounts. Trainers can manage assigned members' plans, use the gym store, submit leave requests, and scan the gym QR token to record their own check-in/out. Store checkout deducts stock atomically, rejects shortages, applies validated invoice-level discounts, and calculates trainer incentives from discounted net sales. Three gym-scoped starter workout templates are seeded idempotently for each trainer. Members get a compact occupancy/subscription/QR hero, workout/nutrition/support tabs, a camera dialog, persistent set-rest timer, and their own tenant-scoped attendance history.
 
 ## QR check-in and occupancy rules
 

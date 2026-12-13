@@ -23,6 +23,13 @@ test('database migrations can be rerun without losing tenant store data', (t) =>
   assert.equal(product.stock_quantity, 4);
   assert.ok(second.prepare('PRAGMA table_info(subscriptions)').all()
     .some((column) => column.name === 'frozen_at'));
+  const saleColumns = second.prepare('PRAGMA table_info(store_sales)').all();
+  assert.ok(['subtotal', 'discount_amount', 'discount_percent', 'buyer_staff_id', 'salesperson_id']
+    .every((name) => saleColumns.some((column) => column.name === name)));
+  assert.equal(second.prepare('PRAGMA table_info(supplier_payments)').all()
+    .find((column) => column.name === 'supplier_purchase_id').notnull, 0);
+  assert.ok(second.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get('staff_attendance'));
   assert.ok(second.prepare('PRAGMA foreign_key_list(store_sale_items)').all()
     .some((foreignKey) => foreignKey.table === 'store_products' && foreignKey.from === 'gym_id'));
   second.close();
@@ -888,4 +895,230 @@ test('referral bonuses activate on full subscription payment and redeem against 
   assert.equal(redeemed.data.sale.referral_credit, 100);
   const balance = await app.request('/api/referrals/mine', { token: await app.login('member', 'Member123!') });
   assert.equal(balance.data.balance[0].balance, 0);
+});
+
+test('viewing member debts repeatedly never records or settles a payment', async (t) => {
+  const app = await fixture(t);
+  const member = await app.login('member', 'Member123!');
+  app.db.prepare(`INSERT INTO member_debts
+    (id, gym_id, member_id, source_type, subscription_id, total_amount, paid_amount,
+      remaining_amount, due_date)
+    VALUES (?, ?, ?, 'subscription', ?, 1000, 0, 1000, date('now', '+30 day'))`)
+    .run('refresh-debt-1000', 'demo-gym', 'demo-member', 'demo-subscription');
+
+  for (let reload = 0; reload < 3; reload += 1) {
+    const response = await app.request('/api/members/demo-member/debts', { token: member });
+    assert.equal(response.status, 200);
+    assert.equal(response.data.debts.find((debt) => debt.id === 'refresh-debt-1000').remaining_amount, 1000);
+  }
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS count FROM debt_payments WHERE debt_id = ?')
+    .get('refresh-debt-1000').count, 0);
+  const missingAmount = await app.request('/api/debts/refresh-debt-1000/payments', {
+    method: 'POST', token: member, body: {}
+  });
+  assert.equal(missingAmount.status, 400);
+  assert.equal(app.db.prepare('SELECT paid_amount FROM member_debts WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', 'refresh-debt-1000').paid_amount, 0);
+  const payment = await app.request('/api/debts/refresh-debt-1000/payments', {
+    method: 'POST', token: member, body: { amount: 300 }
+  });
+  assert.equal(payment.status, 201);
+  assert.equal(payment.data.debt.paid_amount, 300);
+  assert.equal(payment.data.debt.remaining_amount, 700);
+});
+
+test('supplier account payments allocate across invoices and expose debit or credit balances', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'ماء', name_en: 'Water', category: 'drinks',
+      selling_price: 10, cost_price: 5, stock_quantity: 0 }
+  });
+  const supplier = await app.request('/api/suppliers', {
+    method: 'POST', token: owner, body: { name: 'Account supplier' }
+  });
+  const createInvoice = (quantity) => app.request('/api/supplier-purchases', {
+    method: 'POST', token: owner, body: {
+      supplier_id: supplier.data.supplier.id,
+      items: [{ product_id: product.data.product.id, quantity, unit_cost: 50 }]
+    }
+  });
+  const first = await createInvoice(2);
+  const second = await createInvoice(1);
+  app.db.prepare('UPDATE supplier_purchases SET created_at = ? WHERE gym_id = ? AND id = ?')
+    .run('2020-01-01 00:00:00', 'demo-gym', first.data.purchase.id);
+  const initial = await app.request('/api/suppliers', { token: owner });
+  const initialAccount = initial.data.suppliers.find((item) => item.id === supplier.data.supplier.id);
+  assert.equal(initialAccount.balance, 150);
+  assert.equal(initialAccount.balance_status, 'debtor');
+
+  const partial = await app.request(`/api/suppliers/${supplier.data.supplier.id}/payments`, {
+    method: 'POST', token: owner, body: { amount: 120, note: 'Account payment' }
+  });
+  assert.equal(partial.status, 201);
+  assert.equal(partial.data.balance, 30);
+  assert.equal(partial.data.balance_status, 'debtor');
+  assert.equal(app.db.prepare('SELECT remaining_amount FROM supplier_purchases WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', first.data.purchase.id).remaining_amount, 0);
+  assert.equal(app.db.prepare('SELECT remaining_amount FROM supplier_purchases WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', second.data.purchase.id).remaining_amount, 30);
+
+  const overpayment = await app.request(`/api/suppliers/${supplier.data.supplier.id}/payments`, {
+    method: 'POST', token: owner, body: { amount: 40 }
+  });
+  assert.equal(overpayment.data.balance, -10);
+  assert.equal(overpayment.data.balance_status, 'creditor');
+  const payments = app.db.prepare(`SELECT gym_id, supplier_id, supplier_purchase_id, amount
+    FROM supplier_payments WHERE supplier_id = ?`).all(supplier.data.supplier.id);
+  assert.equal(payments.reduce((sum, item) => sum + item.amount, 0), 160);
+  assert.ok(payments.every((item) => item.gym_id === 'demo-gym'));
+  assert.ok(payments.some((item) => item.supplier_purchase_id === null));
+});
+
+test('staff updates validate and persist role, salary, and commission changes', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const staff = await app.request('/api/users', {
+    method: 'POST', token: owner, body: {
+      name: 'Flexible staff', username: 'flexible-staff', password: 'Flexible123!',
+      role: 'trainer', base_salary: 1000, commission_rate: 5
+    }
+  });
+  const updated = await app.request(`/api/users/${staff.data.user.id}`, {
+    method: 'PATCH', token: owner,
+    body: { role: 'receptionist', base_salary: 1500, commission_rate: 12.5 }
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.data.user.role, 'receptionist');
+  const compensation = app.db.prepare(`SELECT base_salary, commission_rate FROM staff_compensation
+    WHERE gym_id = ? AND staff_id = ?`).get('demo-gym', staff.data.user.id);
+  assert.equal(compensation.base_salary, 1500);
+  assert.equal(compensation.commission_rate, 12.5);
+  const roleChange = await app.request(`/api/users/${staff.data.user.id}`, {
+    method: 'PATCH', token: owner, body: { role: 'trainer', commission_rate: 8 }
+  });
+  assert.equal(roleChange.status, 200);
+  assert.equal(roleChange.data.user.role, 'trainer');
+  const invalidRole = await app.request(`/api/users/${staff.data.user.id}`, {
+    method: 'PATCH', token: owner, body: { role: 'owner' }
+  });
+  assert.equal(invalidRole.status, 400);
+});
+
+test('staff QR scans record gym-scoped check-in and check-out timestamps', async (t) => {
+  const app = await fixture(t);
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  const qrToken = app.db.prepare('SELECT qr_token FROM gyms WHERE id = ?').get('demo-gym').qr_token;
+  const invalid = await app.request('/api/staff/attendance/scan', {
+    method: 'POST', token: trainer, body: { qr_token: 'not-this-gym' }
+  });
+  assert.equal(invalid.status, 403);
+  const checkedIn = await app.request('/api/staff/attendance/scan', {
+    method: 'POST', token: trainer, body: { qr_token: qrToken }
+  });
+  assert.equal(checkedIn.status, 201);
+  assert.equal(checkedIn.data.action, 'check_in');
+  assert.ok(checkedIn.data.attendance.checked_in_at);
+  assert.equal(checkedIn.data.attendance.checked_out_at, null);
+  const checkedOut = await app.request('/api/staff/attendance/scan', {
+    method: 'POST', token: trainer, body: { qr_token: qrToken }
+  });
+  assert.equal(checkedOut.status, 200);
+  assert.equal(checkedOut.data.action, 'check_out');
+  assert.ok(checkedOut.data.attendance.checked_out_at);
+
+  const receptionistCheckIn = await app.request('/api/staff/attendance/scan', {
+    method: 'POST', token: receptionist, body: { qr_token: qrToken }
+  });
+  assert.equal(receptionistCheckIn.status, 201);
+  const log = await app.request('/api/staff/attendance', { token: receptionist });
+  assert.equal(log.status, 200);
+  assert.equal(log.data.attendance.length, 2);
+  assert.ok(log.data.attendance.every((item) => item.gym_id === 'demo-gym'));
+
+  await app.request('/api/admin/gyms', {
+    method: 'POST', token: await app.login('admin', 'Admin123!'),
+    body: { name: 'Other Gym', owner_name: 'Other Owner', owner_username: 'other-owner',
+      owner_password: 'OtherOwner123!', max_members: 10, billing_cycle: 'monthly', subscription_price: 0 }
+  });
+  const otherOwner = await app.login('other-owner', 'OtherOwner123!');
+  const isolated = await app.request('/api/staff/attendance', { token: otherOwner });
+  assert.deepEqual(isolated.data.attendance, []);
+});
+
+test('trainers can purchase store items on account with stock deduction and tenant scoping', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const trainer = await app.login('trainer', 'Trainer123!');
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'وجبة', name_en: 'Snack', category: 'snacks',
+      selling_price: 30, cost_price: 10, stock_quantity: 3 }
+  });
+  assert.equal((await app.request('/api/store/products', { token: trainer })).status, 200);
+  const order = await app.request('/api/store/orders', {
+    method: 'POST', token: trainer, body: {
+      items: [{ product_id: product.data.product.id, quantity: 2 }], paid_amount: 10
+    }
+  });
+  assert.equal(order.status, 201);
+  assert.equal(order.data.sale.total, 60);
+  assert.equal(order.data.sale.remaining_amount, 50);
+  assert.equal(app.db.prepare('SELECT stock_quantity FROM store_products WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', product.data.product.id).stock_quantity, 1);
+  const storedSale = app.db.prepare(`SELECT buyer_staff_id, remaining_amount FROM store_sales
+    WHERE gym_id = ? AND id = ?`).get('demo-gym', order.data.sale.id);
+  assert.equal(storedSale.buyer_staff_id, 'demo-trainer');
+  assert.equal(storedSale.remaining_amount, 50);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS count FROM member_debts WHERE gym_id = ? AND store_sale_id = ?')
+    .get('demo-gym', order.data.sale.id).count, 0);
+});
+
+test('store discounts lower net sales and trainer incentives use discounted totals', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  await app.request('/api/users/demo-trainer', {
+    method: 'PATCH', token: owner,
+    body: { base_salary: 0, commission_rate: 20 }
+  });
+  const product = await app.request('/api/store/products', {
+    method: 'POST', token: owner,
+    body: { name_ar: 'مكمل', name_en: 'Supplement', category: 'supplements',
+      selling_price: 100, cost_price: 50, stock_quantity: 3 }
+  });
+  const memberOrder = await app.request('/api/store/sales', {
+    method: 'POST', token: receptionist, body: {
+      member_id: 'demo-member', salesperson_id: 'demo-trainer', discount_percent: 10,
+      items: [{ product_id: product.data.product.id, quantity: 1 }]
+    }
+  });
+  assert.equal(memberOrder.status, 201);
+  assert.equal(memberOrder.data.sale.subtotal, 100);
+  assert.equal(memberOrder.data.sale.discount_amount, 10);
+  assert.equal(memberOrder.data.sale.total, 90);
+  assert.equal(memberOrder.data.sale.items[0].line_total, 90);
+  const trainerOrder = await app.request('/api/store/sales', {
+    method: 'POST', token: receptionist, body: {
+      buyer_staff_id: 'demo-trainer', salesperson_id: 'demo-trainer', discount_amount: 5,
+      items: [{ product_id: product.data.product.id, quantity: 1 }]
+    }
+  });
+  assert.equal(trainerOrder.data.sale.total, 95);
+  const tooLargeDiscount = await app.request('/api/store/sales', {
+    method: 'POST', token: receptionist, body: {
+      discount_amount: 101, items: [{ product_id: product.data.product.id, quantity: 1 }]
+    }
+  });
+  assert.equal(tooLargeDiscount.status, 400);
+
+  const month = new Date().toISOString().slice(0, 7);
+  const payroll = await app.request(`/api/payroll?month=${month}`, { token: owner });
+  assert.equal(payroll.data.payroll.find((item) => item.id === 'demo-trainer').commissions, 37);
+  const lastDay = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+    .toISOString().slice(0, 10);
+  const report = await app.request(`/api/reports/financial?from=${month}-01&to=${lastDay}`, { token: owner });
+  assert.equal(report.data.revenue_breakdown.store_sales, 185);
 });
