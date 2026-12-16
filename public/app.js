@@ -31,6 +31,7 @@ const ar = {
 };
 
 const app = document.querySelector("#app");
+const YOUTUBE_PLAYLIST_URL = "https://youtube.com/playlist?list=PLSEnQTFFLUwE&si=q3clO-hozHgoKRSc";
 let language = localStorage.getItem("gym_language") || "ar";
 let currentUser = null;
 let dashboard = null;
@@ -197,6 +198,24 @@ function loginScreen() {
           <article class="role-card"><span class="role-icon">↗</span><span class="eyebrow">المدرب</span><h3>خطط شخصية وتقدم ملموس</h3><p>أنشئ خطط التدريب والتغذية، وراجع الأداء والسجلات مع كل متدرب.</p><span class="role-detail">تمارين · تغذية · تقدم</span></article>
           <article class="role-card"><span class="role-icon">◉</span><span class="eyebrow">العضو</span><h3>تجربة تدريب متصلة</h3><p>خططك، أهدافك الغذائية، حضورك وتقدمك متاحة من لوحة بسيطة وواضحة.</p><span class="role-detail">خطة · ماكروز · حضور</span></article>
         </div>
+      </section>
+      <section class="landing-playlist-section" aria-labelledby="playlist-heading">
+        <div class="section-intro"><span class="eyebrow">${localeText("مكتبة التدريب", language)}</span>
+          <h2 id="playlist-heading">${localeText("شاهد قائمة تشغيل البرنامج", language)}</h2>
+          <p>${localeText("فيديوهات مختارة تساعدك على متابعة البرنامج خطوة بخطوة.", language)}</p></div>
+        <a class="playlist-card" href="${esc(YOUTUBE_PLAYLIST_URL)}" target="_blank" rel="noopener noreferrer">
+          <div class="playlist-preview" aria-hidden="true">
+            <span class="playlist-label">${localeText("قائمة تشغيل", language)}</span>
+            <span class="playlist-play">▶</span>
+            <span class="playlist-count">▶ ${localeText("مجموعة فيديوهات", language)}</span>
+          </div>
+          <div class="playlist-details">
+            <span class="eyebrow">${localeText("تدريب بإرشاد واضح", language)}</span>
+            <h3>${localeText("قائمة تشغيل البرنامج", language)}</h3>
+            <p>${localeText("افتح YouTube لمشاهدة الحلقات كاملة.", language)}</p>
+            <span class="playlist-link">${localeText("مشاهدة القائمة على YouTube", language)} <span aria-hidden="true">↗</span></span>
+          </div>
+        </a>
       </section>
       <section class="landing-plans" id="landing-plans">
         <div class="section-intro"><span class="eyebrow">باقات المنصة</span><h2>ابدأ بحجمك. <em>وتوسّع براحتك.</em></h2>
@@ -664,10 +683,10 @@ async function renderReception() {
     ${card("تأكيد الحضور المباشر", `<div id="checkin-live" aria-live="polite"><div class="empty">بانتظار عمليات المسح...</div></div>`, "span-8")}
     ${card("تسجيل متدرب جديد", memberForm(plans, [], members.members), "span-6")}
     ${card("قائمة المتدربين", memberRows(members.members, true), "span-6")}
-    ${card("تجديدات خلال ٧ أيام", table(renewals.renewals, ["المتدرب", "الباقة", "تاريخ الانتهاء", "الحصص"],
+    ${card("تجديدات مستحقة خلال ٧ أيام", table(renewals.renewals, ["المتدرب", "الباقة", "تاريخ الانتهاء", "الحصص"],
       (row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.plan_name)}</td><td>${formatDate(row.end_date)}</td>
         <td>${sessionSummary(row)}</td></tr>`), "span-6")}
-    ${card("التجديدات والحصص المنخفضة", table(followUps, ["المتدرب", "الانتهاء", "الحصص", "إجراء"],
+    ${card("متابعة التجديدات والحصص المنخفضة", table(followUps, ["المتدرب", "الانتهاء", "الحصص", "إجراء"],
       (member) => `<tr><td>${esc(member.name)}</td><td>${formatDate(member.subscription.end_date)}</td>
         <td>${sessionSummary(member.subscription)}</td><td><button type="button" class="button secondary small" data-renew="${esc(member.id)}">${localeText("تجديد", language)}</button></td></tr>`), "span-6")}
     ${card("شكاوى المتدربين", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
@@ -805,7 +824,7 @@ async function renderStoreModule() {
       </div>
       <label class="template-save-toggle"><input type="checkbox" name="apply_referral_credit" value="true">
         ${localeText("استخدام رصيد الإحالة المتاح", language)}</label>
-      <button class="button">${localeText("إتمام البيع", language)}</button>
+      <button type="submit" class="button" data-store-checkout>${localeText("إتمام البيع", language)}</button>
     </form>`, "span-6")}
     ${card("الأكثر مبيعًا", table(sales.top_items, [localeText("المنتج", language), localeText("الكمية المباعة", language), localeText("الإيراد", language)],
       (item) => `<tr><td>${esc(localized(item, "name"))}</td><td>${number(item.quantity_sold)}</td><td>${money(item.revenue)}</td></tr>`), "span-6")}
@@ -934,7 +953,8 @@ async function renderOwnerModules() {
         <option value="first_payment" ${settings.activation_rule === "first_payment" ? "selected" : ""}>${localeText("أول دفعة", language)}</option>
         <option value="full_payment" ${settings.activation_rule === "full_payment" ? "selected" : ""}>${localeText("سداد كامل الاشتراك", language)}</option></select></label>
       <button class="button">${localeText("حفظ الإعدادات", language)}</button></form>`, "span-12");
-  const people = `${card("ملفات التعويضات", compensationTable, "span-12")}
+  const people = `${card("ملفات الرواتب والعمولات", `<p class="hint">${localeText(
+    "يُحدد الراتب الأساسي ودورة الدفع الأجر الثابت، وتُضاف عمولات المبيعات والمكافآت وتُطرح الخصومات ضمن مستحقات الشهر المحدد.", language)}</p>${compensationTable}`, "span-12")}
       ${card("ملخص الرواتب الشهرية", `<form id="payroll-month-form" class="inline-month-form">
         <label class="field">${localeText("الشهر", language)}<input name="month" type="month" value="${month}" required></label>
         <button class="button secondary">${localeText("عرض الرواتب", language)}</button></form>
@@ -1451,6 +1471,29 @@ async function renderDashboard() {
     <main class="content"><div class="heading"><div><h1><span>مرحبًا</span><span>${language === "ar" ? "، " : ", "}</span>${esc(currentUser.name)}</h1>
       <p class="muted">لوحة متابعة وإدارة النادي</p></div></div>
       <div class="grid">${["member", "owner", "super_admin"].includes(currentUser.role) ? "" : dashboardStats()}${page}</div></main></div>`;
+  if (["owner", "receptionist"].includes(currentUser.role)) {
+    app.insertAdjacentHTML("beforeend", `<dialog class="app-dialog credentials-dialog" id="member-credentials-dialog">
+      <button type="button" class="dialog-close" data-close-dialog aria-label="${localeText("إغلاق", language)}">×</button>
+      <span class="eyebrow">${localeText("بيانات الدخول", language)}</span>
+      <h2>${localeText("تحديث بيانات دخول العضو", language)}</h2>
+      <p class="hint">${localeText("اترك كلمة المرور فارغة إذا لم ترغب في تغييرها.", language)}</p>
+      <form id="member-credentials-form" class="form-grid">
+        <input type="hidden" name="member_id">
+        <label class="field full">${localeText("اسم المستخدم", language)}
+          <input name="username" autocomplete="username" maxlength="64" required></label>
+        <label class="field full">${localeText("الهاتف", language)}
+          <input name="phone" type="tel" autocomplete="tel"></label>
+        <label class="field full">${localeText("كلمة مرور جديدة", language)}
+          <input name="password" type="password" autocomplete="new-password" minlength="8"
+            placeholder="${localeText("٨ أحرف على الأقل", language)}"></label>
+        <p class="notice error hidden" data-credentials-feedback role="alert"></p>
+        <div class="field full actions">
+          <button type="submit" class="button" data-credentials-save>${localeText("حفظ بيانات الدخول", language)}</button>
+          <button type="button" class="button secondary" data-close-dialog>${localeText("إلغاء", language)}</button>
+        </div>
+      </form>
+    </dialog>`);
+  }
   localize(app);
   bindLanguageButton();
   bindThemeButton();
@@ -1478,6 +1521,54 @@ function bindForms() {
   document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => {
     button.closest("dialog")?.close();
   }));
+  document.querySelectorAll("[data-member-account-edit]").forEach((button) => button.addEventListener("click", () => {
+    const dialog = document.querySelector("#member-credentials-dialog");
+    const form = document.querySelector("#member-credentials-form");
+    if (!dialog || !form) return;
+    form.elements.namedItem("member_id").value = button.dataset.memberAccountEdit;
+    form.elements.namedItem("username").value = button.dataset.username || "";
+    form.elements.namedItem("phone").value = button.dataset.phone || "";
+    form.elements.namedItem("password").value = "";
+    const feedback = form.querySelector("[data-credentials-feedback]");
+    feedback.textContent = "";
+    feedback.classList.add("hidden");
+    dialog.showModal();
+    form.elements.namedItem("username").focus();
+  }));
+  document.querySelector("#member-credentials-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    if (form.dataset.submitting === "true") return;
+    form.dataset.submitting = "true";
+    form.setAttribute("aria-busy", "true");
+    const button = form.querySelector("[data-credentials-save]");
+    const feedback = form.querySelector("[data-credentials-feedback]");
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = localeText("جارٍ الحفظ...", language);
+    feedback.classList.add("hidden");
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      await api(`/api/members/${encodeURIComponent(data.member_id)}`, {
+        method: "PATCH",
+        body: { username: data.username, phone: data.phone, ...(data.password ? { password: data.password } : {}) }
+      });
+      document.querySelector("#member-credentials-dialog")?.close();
+      toast(ar.messages.success);
+      await renderDashboard();
+    } catch (error) {
+      feedback.textContent = localeText(error.message, language);
+      feedback.classList.remove("hidden");
+      toast(error.message, true);
+    } finally {
+      if (form.isConnected) {
+        delete form.dataset.submitting;
+        form.removeAttribute("aria-busy");
+        button.disabled = false;
+        button.textContent = originalText;
+      }
+    }
+  });
   document.querySelector("[data-print-receipt]")?.addEventListener("click", () => window.print());
   document.querySelectorAll("[data-sale-receipt]").forEach((button) => button.addEventListener("click", () => {
     const sale = JSON.parse(button.dataset.saleReceipt);
@@ -1568,6 +1659,13 @@ function bindForms() {
   document.querySelector("#store-cart-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
+    if (form.dataset.submitting === "true") return;
+    form.dataset.submitting = "true";
+    form.setAttribute("aria-busy", "true");
+    const checkoutButton = form.querySelector("[data-store-checkout]");
+    const checkoutLabel = checkoutButton.textContent;
+    checkoutButton.disabled = true;
+    checkoutButton.textContent = localeText("جارٍ إتمام البيع...", language);
     const data = Object.fromEntries(new FormData(form));
     const items = [...form.querySelectorAll("[data-cart-line]")].map((line) => ({
       product_id: line.querySelector("[name='product_id']").value,
@@ -1586,9 +1684,20 @@ function bindForms() {
       const { sale } = await api("/api/store/sales", { method: "POST", body });
       pendingReceipt = { type: "store", sale };
       toast(localeText("تم تسجيل البيع بنجاح", language));
-      await renderDashboard();
+      try {
+        await renderDashboard();
+      } catch (error) {
+        toast(`${localeText("تم تسجيل البيع، لكن تعذر تحديث لوحة التحكم", language)}: ${error.message}`, true);
+      }
     } catch (error) {
       toast(error.message, true);
+    } finally {
+      if (form.isConnected) {
+        delete form.dataset.submitting;
+        form.removeAttribute("aria-busy");
+        checkoutButton.disabled = false;
+        checkoutButton.textContent = checkoutLabel;
+      }
     }
   });
   document.querySelector("#member-store-lines")?.addEventListener("click", (event) => {
@@ -1838,20 +1947,6 @@ function bindForms() {
           await api("/api/exercises/import", { method: "POST", body: { source_id: button.dataset.importExercise } });
           toast(ar.messages.success);
           await renderDashboard();
-        } catch (error) { toast(error.message, true); }
-      }));
-      document.querySelectorAll("[data-member-account-edit]").forEach((button) => button.addEventListener("click", async () => {
-        const username = prompt(localeText("اسم المستخدم", language), button.dataset.username);
-        if (username === null) return;
-        const phone = prompt(localeText("الهاتف", language), button.dataset.phone);
-        if (phone === null) return;
-        const password = prompt(localeText("كلمة مرور جديدة (اتركها فارغة دون تغيير)", language));
-        try {
-          await api(`/api/members/${encodeURIComponent(button.dataset.memberAccountEdit)}`, {
-            method: "PATCH", body: { username, phone, ...(password ? { password } : {}) }
-          });
-          await renderDashboard();
-          toast(ar.messages.success);
         } catch (error) { toast(error.message, true); }
       }));
       localize(output);

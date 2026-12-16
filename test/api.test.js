@@ -48,14 +48,15 @@ async function fixture(t, options = {}) {
     app.db.close();
   });
   const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
-  async function request(path, { method = 'GET', token, body } = {}) {
+  async function request(path, { method = 'GET', token, body, signal } = {}) {
     const response = await fetch(`${baseUrl}${path}`, {
       method,
       headers: {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(body ? { 'content-type': 'application/json' } : {})
       },
-      body: body ? JSON.stringify(body) : undefined
+      body: body ? JSON.stringify(body) : undefined,
+      signal
     });
     return { status: response.status, data: await response.json() };
   }
@@ -600,12 +601,26 @@ test('store checkout decrements stock atomically, rejects shortages, and remains
   const productId = created.data.product.id;
   const sale = await app.request('/api/store/sales', {
     method: 'POST', token: receptionist,
-    body: { payment_method: 'cash', member_id: 'demo-member', items: [{ product_id: productId, quantity: 2 }] }
+    signal: AbortSignal.timeout(5000),
+    body: { payment_method: 'cash', member_id: 'demo-member', paid_amount: 150,
+      items: [{ product_id: productId, quantity: 2 }] }
   });
   assert.equal(sale.status, 201);
   assert.equal(sale.data.sale.total, 200);
+  assert.equal(sale.data.sale.paid_amount, 150);
+  assert.equal(sale.data.sale.remaining_amount, 50);
+  assert.equal(sale.data.sale.items.length, 1);
   assert.equal(app.db.prepare('SELECT stock_quantity FROM store_products WHERE gym_id = ? AND id = ?')
     .get('demo-gym', productId).stock_quantity, 1);
+  const debt = app.db.prepare(`SELECT source_type, total_amount, paid_amount, remaining_amount
+    FROM member_debts WHERE gym_id = ? AND store_sale_id = ?`).get('demo-gym', sale.data.sale.id);
+  assert.equal(debt.source_type, 'store');
+  assert.equal(debt.total_amount, 200);
+  assert.equal(debt.paid_amount, 150);
+  assert.equal(debt.remaining_amount, 50);
+  const sales = await app.request('/api/store/sales', { token: owner });
+  assert.equal(sales.status, 200);
+  assert.ok(sales.data.sales.some((item) => item.id === sale.data.sale.id));
   const insufficient = await app.request('/api/store/sales', {
     method: 'POST', token: receptionist,
     body: { payment_method: 'card', items: [{ product_id: productId, quantity: 2 }] }
@@ -798,6 +813,14 @@ test('phone and account credentials can be updated with role and tenant checks',
   assert.equal(memberUpdate.status, 200);
   assert.equal(memberUpdate.data.member.username, 'member-updated');
   assert.equal(memberUpdate.data.member.phone, '+201234567890');
+  assert.equal((await app.login('member-updated', 'MemberUpdated123!')).length > 0, true);
+  assert.equal((await app.request('/api/auth/login', {
+    method: 'POST', body: { username: 'member-updated', password: 'Member123!' }
+  })).status, 401);
+  const weakPassword = await app.request('/api/members/demo-member', {
+    method: 'PATCH', token: reception, body: { password: 'short' }
+  });
+  assert.equal(weakPassword.status, 400);
   assert.equal((await app.login('member-updated', 'MemberUpdated123!')).length > 0, true);
 
   const staff = await app.request('/api/users', {

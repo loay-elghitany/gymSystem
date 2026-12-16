@@ -15,6 +15,16 @@ test('locale resources provide instant language direction and essential role lab
   assert.equal(localeText('الحصة', 'en'), 'serving');
   assert.equal(localeText('نقطة البيع', 'en'), 'Point of sale');
   assert.equal(localeText('الراتب الأساسي', 'en'), 'Base salary');
+  assert.equal(localeText('ملفات الرواتب والعمولات', 'en'), 'Payroll & commission profiles');
+  assert.equal(localeText(
+    'يُحدد الراتب الأساسي ودورة الدفع الأجر الثابت، وتُضاف عمولات المبيعات والمكافآت وتُطرح الخصومات ضمن مستحقات الشهر المحدد.',
+    'en'
+  ), "Base salary and pay cycle set fixed pay; sales commissions and bonuses are added, deductions are subtracted, and the result is the selected month's net payable.");
+  assert.equal(localeText('تجديدات مستحقة خلال ٧ أيام', 'en'), 'Renewals due within 7 days');
+  assert.equal(localeText('متابعة التجديدات والحصص المنخفضة', 'en'), 'Renewal & low-session follow-ups');
+  assert.equal(localeText('شاهد قائمة تشغيل البرنامج', 'en'), 'Explore the program playlist');
+  assert.equal(localeText('مشاهدة القائمة على YouTube', 'en'), 'Watch the playlist on YouTube');
+  assert.equal(localeText('تحديث بيانات دخول العضو', 'en'), 'Update member login credentials');
   assert.equal(localeText('تجميد الاشتراك', 'en'), 'Freeze membership');
   assert.equal(localeText('ابدأ الآن / تسجيل الدخول', 'en'), 'Get started / Sign in');
   assert.equal(localeText('الماليات', 'en'), 'Financials');
