@@ -74,8 +74,20 @@ Open `http://localhost:3000`. The first run seeds local demo accounts:
 | Trainer | `trainer` | `Trainer123!` |
 | Member | `member` | `Member123!` |
 
-These are local demonstration credentials only. Configure `TOKEN_SECRET` and `PORT` before deployment. This is an MVP, not a fully hardened production service; before handling real member data, add production identity/session management, database backup/recovery, monitoring, rate limits, deployment hardening, and a payment-provider integration.
+These are local demonstration credentials only. Configure `TOKEN_SECRET`, `PUBLIC_URL`, and `PORT` before deployment. Production startup requires a strong secret (at least 32 bytes and 12 distinct characters) and an HTTPS `PUBLIC_URL`. Login, attendance, and receipt submission endpoints have per-process IP/account rate limits and return `429` with `Retry-After`; `GET /api/health` reports application/database availability without exposing internal details.
 
-Production mode does not seed demonstration accounts. On an empty production database, set `BOOTSTRAP_ADMIN_USERNAME` and a `BOOTSTRAP_ADMIN_PASSWORD` of at least 12 characters together with `TOKEN_SECRET`; the initial platform administrator is created once. Set `PUBLIC_URL` to the public HTTPS origin so the reception QR points to the correct app URL. Set `USDA_API_KEY` to enable USDA search/import; local food seeds work without it.
+Production mode does not seed demonstration accounts. On an empty production database, set `BOOTSTRAP_ADMIN_USERNAME` and a `BOOTSTRAP_ADMIN_PASSWORD` of at least 12 characters; the initial platform administrator is created once. Set `PUBLIC_URL` to the public HTTPS origin so the reception QR points to the correct app URL. Set `USDA_API_KEY` to enable USDA search/import; local food seeds work without it.
+
+### Render persistent storage and SQLite backups
+
+Attach a Render Persistent Disk to the service (for example, mounted at `/var/data`) and set `DB_PATH=/var/data/gym.sqlite`. Keep `DB_PATH` on the mounted disk so deploys/restarts do not replace the live database. Back up with `npm run backup`; by default this writes a timestamped, integrity-checked snapshot to `BACKUP_DIR` or `backups/`. You can choose another directory with `npm run backup -- --dir /var/data/backups`. Schedule backups and copy them off the service/disk for disaster recovery; a backup on the same disk is not an independent backup.
+
+To restore, stop the service, preserve the current database, copy the chosen snapshot to the configured `DB_PATH`, then verify it before restarting:
+
+```powershell
+node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(process.env.DB_PATH); console.log(db.prepare('PRAGMA integrity_check').get()); db.close()"
+```
+
+The result must be `{ integrity_check: 'ok' }`. Restart the service and confirm `GET /api/health` returns `200` with `{"status":"ok","database":"ok"}`.
 
 Run automated tests with `npm test`. Set `DB_PATH` to select a database file; tests use isolated temporary databases.

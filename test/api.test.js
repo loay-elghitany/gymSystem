@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createApp } from '../src/server.js';
 import { createDatabase } from '../src/db.js';
@@ -73,6 +75,158 @@ async function fixture(t, options = {}) {
   }
   return { ...app, request, login };
 }
+
+test('health endpoint checks SQLite and exposes only generic status', async (t) => {
+  const app = await fixture(t);
+  const health = await app.request('/api/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(health.data, { status: 'ok', database: 'ok' });
+});
+
+test('login account rate limit returns 429 and Retry-After', async (t) => {
+  const app = await fixture(t, {
+    rateLimits: { loginAccount: { limit: 2, windowMs: 60_000 } }
+  });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = await app.request('/api/auth/login', {
+      method: 'POST', body: { username: 'owner', password: 'wrong-password' }
+    });
+    assert.equal(response.status, 401);
+  }
+  const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'owner', password: 'wrong-password' })
+  });
+  assert.equal(response.status, 429);
+  assert.ok(Number(response.headers.get('retry-after')) > 0);
+  assert.match((await response.json()).error, /المحاولات/);
+});
+
+test('attendance and payment-request endpoints enforce their configured rate limits', async (t) => {
+  const app = await fixture(t, {
+    rateLimits: {
+      attendanceIp: { limit: 2, windowMs: 60_000 },
+      receiptIp: { limit: 2, windowMs: 60_000 }
+    }
+  });
+  const member = await app.login('member', 'Member123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await app.request('/api/check-in', {
+      method: 'POST', token: member, body: { qr_token: 'invalid' }
+    });
+  }
+  const attendanceLimit = await fetch(
+    `http://127.0.0.1:${app.server.address().port}/api/check-in`,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${member}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ qr_token: 'invalid' })
+    }
+  );
+  assert.equal(attendanceLimit.status, 429);
+  assert.ok(Number(attendanceLimit.headers.get('retry-after')) > 0);
+
+  app.db.prepare(`INSERT INTO member_debts
+    (id, gym_id, member_id, source_type, subscription_id, total_amount, paid_amount,
+      remaining_amount, due_date)
+    VALUES ('rate-limit-debt', 'demo-gym', 'demo-member', 'subscription',
+      'demo-subscription', 100, 0, 100, date('now', '+7 day'))`).run();
+  const debtId = app.db.prepare(`SELECT id FROM member_debts
+    WHERE gym_id = ? AND id = ?`).get('demo-gym', 'rate-limit-debt').id;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const request = await app.request(`/api/debts/${debtId}/payment-requests`, {
+      method: 'POST', token: member, body: { amount: 1, payment_method: 'cash' }
+    });
+    assert.equal(request.status, 201);
+  }
+  const receiptLimit = await fetch(
+    `http://127.0.0.1:${app.server.address().port}/api/debts/${debtId}/payment-requests`,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${member}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ amount: 1, payment_method: 'cash' })
+    }
+  );
+  assert.equal(receiptLimit.status, 429);
+  assert.ok(Number(receiptLimit.headers.get('retry-after')) > 0);
+  assert.equal((await app.request('/api/payment-requests', { token: receptionist })).status, 200);
+});
+
+test('production startup rejects missing or insecure production configuration before DB creation', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'gym-saas-production-config-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, 'must-not-be-created.sqlite');
+  const script = "import { createApp } from './src/server.js'; const app = createApp(); app.db.close();";
+  const run = (extraEnvironment) => spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      DB_PATH: databasePath,
+      BOOTSTRAP_ADMIN_USERNAME: 'initial-admin',
+      BOOTSTRAP_ADMIN_PASSWORD: 'StrongBootstrapPassword123!',
+      ...extraEnvironment
+    }
+  });
+
+  const missingSecret = run({ TOKEN_SECRET: '', PUBLIC_URL: 'https://gym.example.com' });
+  assert.notEqual(missingSecret.status, 0);
+  assert.match(missingSecret.stderr, /strong TOKEN_SECRET/);
+  assert.equal(existsSync(databasePath), false);
+
+  const weakSecret = run({
+    TOKEN_SECRET: 'too-short',
+    PUBLIC_URL: 'https://gym.example.com'
+  });
+  assert.notEqual(weakSecret.status, 0);
+  assert.match(weakSecret.stderr, /strong TOKEN_SECRET/);
+  assert.equal(existsSync(databasePath), false);
+
+  const insecureUrl = run({
+    TOKEN_SECRET: 'Abcdefghijklmnopqrstuvwxyz-0123456789-strong',
+    PUBLIC_URL: 'http://gym.example.com'
+  });
+  assert.notEqual(insecureUrl.status, 0);
+  assert.match(insecureUrl.stderr, /PUBLIC_URL.*HTTPS/);
+  assert.equal(existsSync(databasePath), false);
+
+  const valid = run({
+    TOKEN_SECRET: 'Abcdefghijklmnopqrstuvwxyz-0123456789-strong',
+    PUBLIC_URL: 'https://gym.example.com'
+  });
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(existsSync(databasePath), true);
+});
+
+test('backup CLI writes a timestamped snapshot and verifies its SQLite contents', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'gym-saas-backup-test-'));
+  const databasePath = join(directory, 'source.sqlite');
+  const backupDirectory = join(directory, 'snapshots');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const source = createDatabase(databasePath);
+  source.prepare(`INSERT INTO operating_expenses
+    (id, gym_id, category, description, amount, expense_date, created_by)
+    VALUES ('backup-expense', 'demo-gym', 'other', 'backup test', 7, '2025-01-01', 'demo-owner')`).run();
+  source.close();
+
+  const result = spawnSync(process.execPath, ['scripts/backup.js', '--dir', backupDirectory], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: { ...process.env, DB_PATH: databasePath }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const snapshotPath = result.stdout.match(/Verified SQLite backup created: (.+)/)?.[1].trim();
+  assert.ok(snapshotPath);
+  assert.match(snapshotPath, /gym-\d{8}T\d{6}-\d{3}Z-\d+-[a-f0-9]{8}\.sqlite$/);
+  const snapshot = new DatabaseSync(snapshotPath);
+  assert.equal(snapshot.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.equal(snapshot.prepare('SELECT amount FROM operating_expenses WHERE id = ?')
+    .get('backup-expense').amount, 7);
+  snapshot.close();
+});
 
 test('check-in deducts one session atomically, rejects duplicates, and occupancy expires after 90 minutes', async (t) => {
   const app = await fixture(t);
@@ -1003,9 +1157,7 @@ test('payment requests are approval-gated, atomic, and isolated with their recei
     VALUES ('approval-debt', 'demo-gym', 'demo-member', 'subscription',
       'demo-subscription', 1000, 0, 1000, date('now', '+10 day'))`).run();
 
-  const pngData = `data:image/png;base64,${Buffer.from([
-    137, 80, 78, 71, 13, 10, 26, 10
-  ]).toString('base64')}`;
+  const pngData = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=';
   const request = await app.request('/api/debts/approval-debt/payment-requests', {
     method: 'POST', token: member,
     body: {
@@ -1023,6 +1175,15 @@ test('payment requests are approval-gated, atomic, and isolated with their recei
     method: 'POST', token: member,
     body: { amount: 1, payment_method: 'cash', receipt_data: 'data:image/svg+xml;base64,PHN2Zz4=' }
   })).status, 400);
+  assert.equal((await app.request('/api/debts/approval-debt/payment-requests', {
+    method: 'POST', token: member,
+    body: { amount: 1, payment_method: 'cash', receipt_data: pngData.replace('image/png', 'image/jpeg') }
+  })).status, 400);
+  const oversizedReceipt = `data:image/png;base64,${Buffer.alloc(512 * 1024 + 1).toString('base64')}`;
+  assert.equal((await app.request('/api/debts/approval-debt/payment-requests', {
+    method: 'POST', token: member,
+    body: { amount: 1, payment_method: 'cash', receipt_data: oversizedReceipt }
+  })).status, 400);
   assert.equal((await app.request(`/api/payment-requests/${request.data.payment_request.id}`, {
     method: 'PATCH', token: member, body: { status: 'approved' }
   })).status, 403);
@@ -1033,6 +1194,7 @@ test('payment requests are approval-gated, atomic, and isolated with their recei
   );
   assert.equal(receiptResponse.status, 200);
   assert.equal(receiptResponse.headers.get('content-type'), 'image/png');
+  assert.match(receiptResponse.headers.get('content-disposition'), /^attachment;/);
   assert.deepEqual(Buffer.from(await receiptResponse.arrayBuffer()), Buffer.from(pngData.split(',')[1], 'base64'));
 
   const rejected = await app.request(`/api/payment-requests/${request.data.payment_request.id}`, {

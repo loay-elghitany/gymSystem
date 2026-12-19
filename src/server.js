@@ -23,14 +23,15 @@ const paymentReceiptLimit = 512 * 1024;
 const paymentMethods = ['vodafone_cash', 'instapay', 'cash', 'other'];
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, retryAfter = null) {
     super(message);
     this.status = status;
+    this.retryAfter = retryAfter;
   }
 }
 
-const fail = (status, message) => {
-  throw new HttpError(status, message);
+const fail = (status, message, retryAfter = null) => {
+  throw new HttpError(status, message, retryAfter);
 };
 
 function id() {
@@ -68,21 +69,101 @@ function roundMoney(value) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+function validStrongSecret(secret) {
+  return typeof secret === 'string' && Buffer.byteLength(secret, 'utf8') >= 32 &&
+    new Set(secret).size >= 12 && !/^(.{1,4})\1+$/.test(secret);
+}
+
+function validateProductionEnvironment(environment) {
+  if (!validStrongSecret(environment.TOKEN_SECRET)) {
+    throw new Error('Production requires a strong TOKEN_SECRET of at least 32 bytes');
+  }
+  let publicUrl;
+  try {
+    publicUrl = new URL(environment.PUBLIC_URL);
+  } catch {
+    throw new Error('Production requires PUBLIC_URL to be a valid HTTPS URL');
+  }
+  if (publicUrl.protocol !== 'https:' || !publicUrl.hostname ||
+      publicUrl.username || publicUrl.password) {
+    throw new Error('Production requires PUBLIC_URL to use HTTPS');
+  }
+}
+
 function paymentReceipt(dataUrl) {
   if (dataUrl === undefined || dataUrl === null || dataUrl === '') return null;
   if (typeof dataUrl !== 'string') fail(400, 'صورة الإيصال غير صحيحة');
   const match = dataUrl.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/);
   if (!match || match[2].length % 4 !== 0) fail(400, 'نوع صورة الإيصال غير مدعوم');
   const data = Buffer.from(match[2], 'base64');
+  if (data.toString('base64') !== match[2]) fail(400, 'ترميز صورة الإيصال غير صحيح');
   if (!data.length || data.length > paymentReceiptLimit) fail(400, 'حجم صورة الإيصال أكبر من المسموح');
   const signatures = {
-    'image/png': data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
-    'image/jpeg': data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff,
+    'image/png': validPngReceipt(data),
+    'image/jpeg': validJpegReceipt(data),
     'image/webp': data.subarray(0, 4).toString() === 'RIFF' &&
-      data.subarray(8, 12).toString() === 'WEBP'
+      data.subarray(8, 12).toString() === 'WEBP' && validWebpReceipt(data)
   };
   if (!signatures[match[1]]) fail(400, 'محتوى صورة الإيصال لا يطابق نوع الملف');
   return { mime: match[1], data };
+}
+
+function validPngReceipt(data) {
+  if (!data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return false;
+  let offset = 8;
+  let hasHeader = false;
+  let hasImageData = false;
+  while (offset + 12 <= data.length) {
+    const chunkLength = data.readUInt32BE(offset);
+    const chunkType = data.subarray(offset + 4, offset + 8).toString('ascii');
+    const end = offset + 12 + chunkLength;
+    if (end > data.length) return false;
+    if (!hasHeader) {
+      if (chunkType !== 'IHDR' || chunkLength !== 13) return false;
+      hasHeader = true;
+    }
+    if (chunkType === 'IDAT') hasImageData = true;
+    if (chunkType === 'IEND') return chunkLength === 0 && hasImageData && end === data.length;
+    offset = end;
+  }
+  return false;
+}
+
+function validJpegReceipt(data) {
+  if (data.length < 12 || data[0] !== 0xff || data[1] !== 0xd8 ||
+      data[data.length - 2] !== 0xff || data[data.length - 1] !== 0xd9) return false;
+  let offset = 2;
+  while (offset + 4 <= data.length) {
+    if (data[offset] !== 0xff) return false;
+    while (data[offset] === 0xff) offset += 1;
+    const marker = data[offset++];
+    if (marker === 0xda) {
+      return offset + 2 <= data.length && offset + data.readUInt16BE(offset) <= data.length - 2;
+    }
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0x00 ||
+        (marker >= 0xd0 && marker <= 0xd7)) return false;
+    if (offset + 2 > data.length) return false;
+    const segmentLength = data.readUInt16BE(offset);
+    if (segmentLength < 2 || offset + segmentLength > data.length) return false;
+    offset += segmentLength;
+  }
+  return false;
+}
+
+function validWebpReceipt(data) {
+  if (data.length < 20 || data.readUInt32LE(4) !== data.length - 8) return false;
+  const allowedChunks = new Set(['VP8 ', 'VP8L', 'VP8X', 'ALPH', 'ANIM', 'ANMF', 'ICCP', 'EXIF', 'XMP ']);
+  let offset = 12;
+  let hasImage = false;
+  while (offset + 8 <= data.length) {
+    const chunkType = data.subarray(offset, offset + 4).toString('ascii');
+    const chunkLength = data.readUInt32LE(offset + 4);
+    const end = offset + 8 + chunkLength + (chunkLength % 2);
+    if (!allowedChunks.has(chunkType) || end > data.length) return false;
+    if (['VP8 ', 'VP8L', 'ANMF'].includes(chunkType)) hasImage = true;
+    offset = end;
+  }
+  return hasImage && offset === data.length;
 }
 
 function positiveInteger(value, label) {
@@ -510,13 +591,27 @@ function insertNutritionMeals(db, gymId, nutritionPlanId, meals) {
 }
 
 export function createApp(options = {}) {
+  const production = process.env.NODE_ENV === 'production';
+  if (production) validateProductionEnvironment(process.env);
   const db = options.db || createDatabase(options.dbPath, {
     seedDemo: options.seedDemo ?? process.env.NODE_ENV !== 'production'
   });
-  const secret = options.tokenSecret || process.env.TOKEN_SECRET || 'local-development-secret-change-before-deploy';
-  const publicUrl = process.env.PUBLIC_URL;
+  const secret = production ? process.env.TOKEN_SECRET :
+    options.tokenSecret || process.env.TOKEN_SECRET || 'local-development-secret-change-before-deploy';
+  const publicUrl = production ? process.env.PUBLIC_URL : options.publicUrl ?? process.env.PUBLIC_URL;
   const usdaApiKey = options.usdaApiKey ?? process.env.USDA_API_KEY;
   const fetchExternal = options.fetchImpl || globalThis.fetch;
+  const rateLimits = {
+    loginIp: { limit: 20, windowMs: 15 * 60_000 },
+    loginAccount: { limit: 8, windowMs: 15 * 60_000 },
+    attendanceIp: { limit: 60, windowMs: 5 * 60_000 },
+    attendanceAccount: { limit: 30, windowMs: 5 * 60_000 },
+    receiptIp: { limit: 15, windowMs: 15 * 60_000 },
+    receiptAccount: { limit: 10, windowMs: 15 * 60_000 },
+    ...options.rateLimits
+  };
+  const rateLimitBuckets = new Map();
+  let lastRateLimitSweep = 0;
   let wgerCatalogCache;
   let wgerCatalogCachePartial = false;
   let wgerCatalogCacheExpires = 0;
@@ -617,12 +712,6 @@ export function createApp(options = {}) {
     });
   }
 
-  if (process.env.NODE_ENV === 'production' && !options.tokenSecret && !process.env.TOKEN_SECRET) {
-    throw new Error('يجب ضبط TOKEN_SECRET في بيئة الإنتاج');
-  }
-  if (process.env.NODE_ENV === 'production' && !publicUrl) {
-    throw new Error('يجب ضبط PUBLIC_URL في بيئة الإنتاج لتوليد رمز استقبال صحيح');
-  }
   const bootstrapUsername = process.env.BOOTSTRAP_ADMIN_USERNAME;
   const bootstrapPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD;
   if (Boolean(bootstrapUsername) !== Boolean(bootstrapPassword)) {
@@ -658,6 +747,53 @@ export function createApp(options = {}) {
     } catch {
       fail(400, 'صيغة البيانات غير صحيحة');
     }
+  }
+
+  function applyRateLimit(name, key) {
+    const config = rateLimits[name];
+    if (!config || !Number.isInteger(config.limit) || config.limit < 1 ||
+        !Number.isInteger(config.windowMs) || config.windowMs < 1) {
+      throw new Error(`Invalid rate-limit configuration: ${name}`);
+    }
+    const now = Date.now();
+    if (now - lastRateLimitSweep > 60_000) {
+      for (const [bucketKey, bucket] of rateLimitBuckets) {
+        if (bucket.resetAt <= now) rateLimitBuckets.delete(bucketKey);
+      }
+      lastRateLimitSweep = now;
+    }
+    const bucketKey = `${name}:${key}`;
+    let bucket = rateLimitBuckets.get(bucketKey);
+    if (!bucket || bucket.resetAt <= now) {
+      if (rateLimitBuckets.size >= 50_000) {
+        for (const oldestKey of rateLimitBuckets.keys()) {
+          rateLimitBuckets.delete(oldestKey);
+          if (rateLimitBuckets.size < 40_000) break;
+        }
+      }
+      bucket = { count: 0, resetAt: now + config.windowMs };
+      rateLimitBuckets.set(bucketKey, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > config.limit) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      fail(429, 'تم تجاوز عدد المحاولات المسموح. أعد المحاولة لاحقًا.', retryAfter);
+    }
+  }
+
+  function rateLimitRule(method, pathname) {
+    if (method !== 'POST') return null;
+    if (pathname === '/api/auth/login') {
+      return { ip: 'loginIp', account: 'loginAccount', accountKind: 'username' };
+    }
+    if (['/api/check-in', '/api/staff/attendance/scan', '/api/reception/manual-check-in']
+      .includes(pathname)) {
+      return { ip: 'attendanceIp', account: 'attendanceAccount', accountKind: 'user' };
+    }
+    if (/^\/api\/debts\/[^/]+\/payment-requests$/.test(pathname)) {
+      return { ip: 'receiptIp', account: 'receiptAccount', accountKind: 'user' };
+    }
+    return null;
   }
 
   function authorizedUser(request) {
@@ -718,10 +854,13 @@ export function createApp(options = {}) {
   async function handleApi(request, response, url) {
     const method = request.method;
     const pathname = url.pathname;
+    const rateLimit = rateLimitRule(method, pathname);
+    if (rateLimit) applyRateLimit(rateLimit.ip, request.socket.remoteAddress || 'unknown');
     const body = method === 'POST' || method === 'PATCH' ? await readBody(request) : {};
 
     if (method === 'POST' && pathname === '/api/auth/login') {
       const { username, password } = validateCredentials(body);
+      applyRateLimit(rateLimit.account, username.toLocaleLowerCase('en-US'));
       const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
       if (!user || !verifyPassword(password, user.password_hash)) fail(401, 'اسم المستخدم أو كلمة المرور غير صحيحة');
       if (user.status !== 'active') fail(403, 'تم إيقاف هذا الحساب؛ يرجى التواصل مع إدارة الجيم');
@@ -729,7 +868,21 @@ export function createApp(options = {}) {
       return sendJson(response, 200, { token: createToken(user, secret), user: userView(user) });
     }
 
+    if (method === 'GET' && pathname === '/api/health') {
+      try {
+        const health = db.prepare('SELECT 1 AS connected').get();
+        if (health.connected !== 1) throw new Error('Database connectivity check failed');
+        return sendJson(response, 200, { status: 'ok', database: 'ok' });
+      } catch {
+        console.error('Health check could not reach the database');
+        return sendJson(response, 503, { status: 'unavailable', database: 'unavailable' });
+      }
+    }
+
     const user = authorizedUser(request);
+    if (rateLimit?.accountKind === 'user') {
+      applyRateLimit(rateLimit.account, user.id);
+    }
     if (method === 'GET' && pathname === '/api/auth/me') {
       return sendJson(response, 200, { user: userView(user) });
     }
@@ -2132,6 +2285,7 @@ export function createApp(options = {}) {
       response.writeHead(200, {
         'content-type': receipt.receipt_mime,
         'content-length': image.length,
+        'content-disposition': `attachment; filename="receipt.${receipt.receipt_mime === 'image/jpeg' ? 'jpg' : receipt.receipt_mime.slice(6)}"`,
         'cache-control': 'private, no-store',
         'x-content-type-options': 'nosniff',
         'content-security-policy': "default-src 'none'; sandbox"
@@ -2849,7 +3003,10 @@ export function createApp(options = {}) {
       }
       const status = error instanceof HttpError ? error.status : 500;
       if (status === 500) console.error(error);
-      response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+      response.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        ...(error.retryAfter ? { 'retry-after': String(error.retryAfter) } : {})
+      });
       response.end(JSON.stringify({ error: status === 500 ? 'حدث خطأ غير متوقع' : error.message }));
     }
   });

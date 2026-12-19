@@ -874,6 +874,7 @@ export const locales = {
       "جارٍ التسجيل...": "Logging...",
       "سجل التمرين": "Workout history",
       "تكرار": "reps",
+      "تم تجاوز عدد المحاولات المسموح. أعد المحاولة لاحقًا.": "Too many attempts. Please try again later.",
       "paid": "Paid",
       "trainer": "Trainer",
       "receptionist": "Reception",
