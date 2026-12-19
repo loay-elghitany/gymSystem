@@ -511,6 +511,32 @@ export function createDatabase(
       FOREIGN KEY (gym_id, debt_id) REFERENCES member_debts(gym_id, id),
       FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id)
     );
+    CREATE TABLE IF NOT EXISTS payment_requests (
+      id TEXT PRIMARY KEY,
+      gym_id TEXT NOT NULL REFERENCES gyms(id),
+      debt_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount > 0),
+      payment_method TEXT NOT NULL CHECK (
+        payment_method IN ('vodafone_cash', 'instapay', 'cash', 'other')
+      ),
+      transfer_reference TEXT NOT NULL DEFAULT '',
+      receipt_mime TEXT CHECK (
+        receipt_mime IS NULL OR receipt_mime IN ('image/png', 'image/jpeg', 'image/webp')
+      ),
+      receipt_data BLOB,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      rejection_reason TEXT NOT NULL DEFAULT '',
+      reviewed_by TEXT,
+      reviewed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (gym_id, id),
+      FOREIGN KEY (gym_id, debt_id) REFERENCES member_debts(gym_id, id),
+      FOREIGN KEY (gym_id, member_id) REFERENCES members(gym_id, id),
+      FOREIGN KEY (gym_id, reviewed_by) REFERENCES users(gym_id, id),
+      CHECK ((receipt_mime IS NULL AND receipt_data IS NULL) OR
+             (receipt_mime IS NOT NULL AND receipt_data IS NOT NULL))
+    );
     CREATE TABLE IF NOT EXISTS debt_reminder_logs (
       id TEXT PRIMARY KEY,
       gym_id TEXT NOT NULL REFERENCES gyms(id),
@@ -547,6 +573,8 @@ export function createDatabase(
     );
     CREATE INDEX IF NOT EXISTS idx_supplier_purchases_balance ON supplier_purchases(gym_id, remaining_amount);
     CREATE INDEX IF NOT EXISTS idx_member_debts_member ON member_debts(gym_id, member_id, status, due_date);
+    CREATE INDEX IF NOT EXISTS idx_payment_requests_review
+      ON payment_requests(gym_id, status, created_at);
     CREATE INDEX IF NOT EXISTS idx_debt_reminder_logs ON debt_reminder_logs(gym_id, sent_at);
     CREATE INDEX IF NOT EXISTS idx_members_gym ON members(gym_id);
     CREATE INDEX IF NOT EXISTS idx_subscriptions_member ON subscriptions(gym_id, member_id, end_date);

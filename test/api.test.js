@@ -29,6 +29,10 @@ test('database migrations can be rerun without losing tenant store data', (t) =>
   assert.equal(second.prepare('PRAGMA table_info(supplier_payments)').all()
     .find((column) => column.name === 'supplier_purchase_id').notnull, 0);
   assert.ok(second.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get('payment_requests'));
+  assert.ok(second.prepare('PRAGMA table_info(payment_requests)').all()
+    .some((column) => column.name === 'receipt_data' && column.type === 'BLOB'));
+  assert.ok(second.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
     .get('staff_attendance'));
   assert.ok(second.prepare('PRAGMA foreign_key_list(store_sale_items)').all()
     .some((foreignKey) => foreignKey.table === 'store_products' && foreignKey.from === 'gym_id'));
@@ -296,6 +300,10 @@ test('trainers manage member plans, members file complaints, and owners see fina
   assert.equal(workout.status, 201);
   const memberWorkout = await app.request('/api/members/demo-member/workouts', { token: memberToken });
   assert.equal(memberWorkout.data.workouts[0].exercises[0].name, 'Goblet Squat');
+  const memberPlanEdit = await app.request(`/api/workouts/${workout.data.workout.id}`, {
+    method: 'PATCH', token: memberToken, body: { title: 'Changed by member' }
+  });
+  assert.equal(memberPlanEdit.status, 403);
 
   const nutrition = await app.request('/api/members/demo-member/nutrition', {
     method: 'POST', token: trainerToken,
@@ -401,6 +409,20 @@ test('weekly package limits, food macros, workout templates, and member set logs
   assert.equal(loggedSet.status, 201);
   const updatedWorkout = await app.request('/api/members/demo-member/workouts', { token: memberToken });
   assert.equal(updatedWorkout.data.workouts[0].exercises[0].logs.length, 1);
+  assert.deepEqual(
+    (({ set_number, reps_completed, weight }) => ({ set_number, reps_completed, weight }))(
+      updatedWorkout.data.workouts[0].exercises[0].logs[0]
+    ),
+    { set_number: 1, reps_completed: 8, weight: 20 }
+  );
+  const persistedLog = {
+    ...app.db.prepare(`SELECT gym_id, member_id, reps_completed, weight
+      FROM workout_logs WHERE gym_id = ? AND member_id = ? AND workout_exercise_id = ?`)
+      .get('demo-gym', 'demo-member', workoutExercise.id)
+  };
+  assert.deepEqual(persistedLog, {
+    gym_id: 'demo-gym', member_id: 'demo-member', reps_completed: 8, weight: 20
+  });
 });
 
 test('gym catalogs are bilingual, gym scoped, and use only the vetted male visual', async (t) => {
@@ -798,8 +820,17 @@ test('member storefront orders deduct stock and create debt with a deadline', as
   const settlement = await app.request(`/api/debts/${debts.data.debts[0].id}/payments`, {
     method: 'POST', token: member, body: { amount: 40 }
   });
-  assert.equal(settlement.status, 201);
-  assert.equal(settlement.data.debt.status, 'paid');
+  assert.equal(settlement.status, 403);
+  const paymentRequest = await app.request(`/api/debts/${debts.data.debts[0].id}/payment-requests`, {
+    method: 'POST', token: member, body: { amount: 40, payment_method: 'cash' }
+  });
+  assert.equal(paymentRequest.status, 201);
+  const approved = await app.request(`/api/payment-requests/${paymentRequest.data.payment_request.id}`, {
+    method: 'PATCH', token: owner, body: { status: 'approved' }
+  });
+  assert.equal(approved.status, 200);
+  assert.equal((await app.request(`/api/members/demo-member/debts`, { token: member }))
+    .data.debts.find((debt) => debt.id === debts.data.debts[0].id).status, 'paid');
 });
 
 test('phone and account credentials can be updated with role and tenant checks', async (t) => {
@@ -897,10 +928,16 @@ test('referral bonuses activate on full subscription payment and redeem against 
   const empty = await app.request('/api/referrals/mine', { token: await app.login('member', 'Member123!') });
   assert.equal(empty.data.balance.length, 0);
   const debt = (await app.request(`/api/members/${created.data.member.id}/debts`, { token: member })).data.debts[0];
-  const paid = await app.request(`/api/debts/${debt.id}/payments`, {
-    method: 'POST', token: member, body: { amount: debt.remaining_amount }
+  const paymentRequest = await app.request(`/api/debts/${debt.id}/payment-requests`, {
+    method: 'POST', token: member, body: {
+      amount: debt.remaining_amount, payment_method: 'cash'
+    }
   });
-  assert.equal(paid.status, 201);
+  assert.equal(paymentRequest.status, 201);
+  const paid = await app.request(`/api/payment-requests/${paymentRequest.data.payment_request.id}`, {
+    method: 'PATCH', token: owner, body: { status: 'approved' }
+  });
+  assert.equal(paid.status, 200);
   const referrer = await app.request('/api/referrals/mine', { token: await app.login('member', 'Member123!') });
   assert.equal(referrer.data.balance[0].balance, 100);
 
@@ -936,18 +973,154 @@ test('viewing member debts repeatedly never records or settles a payment', async
   }
   assert.equal(app.db.prepare('SELECT COUNT(*) AS count FROM debt_payments WHERE debt_id = ?')
     .get('refresh-debt-1000').count, 0);
-  const missingAmount = await app.request('/api/debts/refresh-debt-1000/payments', {
-    method: 'POST', token: member, body: {}
+  const missingAmount = await app.request('/api/debts/refresh-debt-1000/payment-requests', {
+    method: 'POST', token: member, body: { payment_method: 'cash' }
   });
   assert.equal(missingAmount.status, 400);
   assert.equal(app.db.prepare('SELECT paid_amount FROM member_debts WHERE gym_id = ? AND id = ?')
     .get('demo-gym', 'refresh-debt-1000').paid_amount, 0);
-  const payment = await app.request('/api/debts/refresh-debt-1000/payments', {
-    method: 'POST', token: member, body: { amount: 300 }
+  const payment = await app.request('/api/debts/refresh-debt-1000/payment-requests', {
+    method: 'POST', token: member, body: { amount: 300, payment_method: 'cash' }
   });
   assert.equal(payment.status, 201);
-  assert.equal(payment.data.debt.paid_amount, 300);
-  assert.equal(payment.data.debt.remaining_amount, 700);
+  assert.equal(payment.data.payment_request.status, 'pending');
+  assert.equal(app.db.prepare('SELECT paid_amount, remaining_amount FROM member_debts WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', 'refresh-debt-1000').remaining_amount, 1000);
+  assert.equal((await app.request('/api/debts/refresh-debt-1000/payments', {
+    method: 'POST', token: member, body: { amount: 300 }
+  })).status, 403);
+});
+
+test('payment requests are approval-gated, atomic, and isolated with their receipt images by gym', async (t) => {
+  const app = await fixture(t);
+  const member = await app.login('member', 'Member123!');
+  const owner = await app.login('owner', 'Owner123!');
+  const receptionist = await app.login('reception', 'Reception123!');
+  const admin = await app.login('admin', 'Admin123!');
+  app.db.prepare(`INSERT INTO member_debts
+    (id, gym_id, member_id, source_type, subscription_id, total_amount, paid_amount,
+      remaining_amount, due_date)
+    VALUES ('approval-debt', 'demo-gym', 'demo-member', 'subscription',
+      'demo-subscription', 1000, 0, 1000, date('now', '+10 day'))`).run();
+
+  const pngData = `data:image/png;base64,${Buffer.from([
+    137, 80, 78, 71, 13, 10, 26, 10
+  ]).toString('base64')}`;
+  const request = await app.request('/api/debts/approval-debt/payment-requests', {
+    method: 'POST', token: member,
+    body: {
+      amount: 300, payment_method: 'vodafone_cash',
+      transfer_reference: 'TX-123', receipt_data: pngData
+    }
+  });
+  assert.equal(request.status, 201);
+  assert.equal(request.data.payment_request.status, 'pending');
+  assert.equal(request.data.due_date, app.db.prepare('SELECT due_date FROM member_debts WHERE id = ?')
+    .get('approval-debt').due_date);
+  assert.equal(app.db.prepare('SELECT remaining_amount FROM member_debts WHERE gym_id = ? AND id = ?')
+    .get('demo-gym', 'approval-debt').remaining_amount, 1000);
+  assert.equal((await app.request(`/api/debts/approval-debt/payment-requests`, {
+    method: 'POST', token: member,
+    body: { amount: 1, payment_method: 'cash', receipt_data: 'data:image/svg+xml;base64,PHN2Zz4=' }
+  })).status, 400);
+  assert.equal((await app.request(`/api/payment-requests/${request.data.payment_request.id}`, {
+    method: 'PATCH', token: member, body: { status: 'approved' }
+  })).status, 403);
+
+  const receiptResponse = await fetch(
+    `http://127.0.0.1:${app.server.address().port}${request.data.payment_request.receipt_url}`,
+    { headers: { authorization: `Bearer ${owner}` } }
+  );
+  assert.equal(receiptResponse.status, 200);
+  assert.equal(receiptResponse.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await receiptResponse.arrayBuffer()), Buffer.from(pngData.split(',')[1], 'base64'));
+
+  const rejected = await app.request(`/api/payment-requests/${request.data.payment_request.id}`, {
+    method: 'PATCH', token: receptionist,
+    body: { status: 'rejected', rejection_reason: 'Reference needs clarification' }
+  });
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.data.payment_request.status, 'rejected');
+  assert.equal(rejected.data.payment_request.rejection_reason, 'Reference needs clarification');
+  assert.equal(app.db.prepare('SELECT paid_amount, remaining_amount FROM member_debts WHERE id = ?')
+    .get('approval-debt').remaining_amount, 1000);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS count FROM debt_payments WHERE debt_id = ?')
+    .get('approval-debt').count, 0);
+
+  const secondRequest = await app.request('/api/debts/approval-debt/payment-requests', {
+    method: 'POST', token: member, body: { amount: 300, payment_method: 'instapay' }
+  });
+  const approved = await app.request(`/api/payment-requests/${secondRequest.data.payment_request.id}`, {
+    method: 'PATCH', token: owner, body: { status: 'approved' }
+  });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.data.payment_request.status, 'approved');
+  assert.deepEqual({ ...app.db.prepare(`SELECT paid_amount, remaining_amount, status
+    FROM member_debts WHERE gym_id = ? AND id = ?`).get('demo-gym', 'approval-debt') }, {
+    paid_amount: 300, remaining_amount: 700, status: 'open'
+  });
+  assert.deepEqual({ ...app.db.prepare(`SELECT gym_id, debt_id, member_id, amount, note
+    FROM debt_payments WHERE gym_id = ? AND debt_id = ?`).get('demo-gym', 'approval-debt') }, {
+    gym_id: 'demo-gym',
+    debt_id: 'approval-debt',
+    member_id: 'demo-member',
+    amount: 300,
+    note: 'Approved instapay'
+  });
+  assert.equal((await app.request(`/api/payment-requests/${secondRequest.data.payment_request.id}`, {
+    method: 'PATCH', token: receptionist, body: { status: 'approved' }
+  })).status, 409);
+
+  const createdGym = await app.request('/api/admin/gyms', {
+    method: 'POST', token: admin,
+    body: {
+      name: 'Isolated Gym', owner_name: 'Other Owner',
+      owner_username: 'payment-owner-other', owner_password: 'OtherOwner123!',
+      max_members: 5, billing_cycle: 'monthly', subscription_price: 500
+    }
+  });
+  const otherOwner = await app.login('payment-owner-other', 'OtherOwner123!');
+  const otherPlan = await app.request('/api/plans', {
+    method: 'POST', token: otherOwner,
+    body: { name: 'Other plan', duration_days: 30, price: 500 }
+  });
+  const otherMember = await app.request('/api/members', {
+    method: 'POST', token: otherOwner,
+    body: {
+      name: 'Other member', username: 'payment-member-other', password: 'OtherMember123!',
+      plan_id: otherPlan.data.plan.id, paid_amount: 0
+    }
+  });
+  const otherMemberToken = await app.login('payment-member-other', 'OtherMember123!');
+  const otherDebt = (await app.request(`/api/members/${otherMember.data.member.id}/debts`, {
+    token: otherMemberToken
+  })).data.debts[0];
+  const otherRequest = await app.request(`/api/debts/${otherDebt.id}/payment-requests`, {
+    method: 'POST', token: otherMemberToken,
+    body: { amount: 10, payment_method: 'cash', receipt_data: pngData }
+  });
+  assert.equal(otherRequest.status, 201);
+  const ownQueue = await app.request('/api/payment-requests', { token: owner });
+  const otherQueue = await app.request('/api/payment-requests', { token: otherOwner });
+  assert.ok(ownQueue.data.requests.some((item) => item.id === request.data.payment_request.id));
+  assert.ok(ownQueue.data.requests.every((item) => item.gym_id === 'demo-gym'));
+  assert.deepEqual(otherQueue.data.requests.map((item) => item.id), [otherRequest.data.payment_request.id]);
+  const otherReceiptUrl = otherQueue.data.requests[0].receipt_url;
+  assert.ok(otherReceiptUrl);
+  const otherReceipt = await fetch(
+    `http://127.0.0.1:${app.server.address().port}${otherReceiptUrl}`,
+    { headers: { authorization: `Bearer ${otherOwner}` } }
+  );
+  assert.equal(otherReceipt.status, 200);
+  assert.equal((await fetch(
+    `http://127.0.0.1:${app.server.address().port}${otherReceiptUrl}`,
+    { headers: { authorization: `Bearer ${owner}` } }
+  )).status, 404);
+  assert.equal((await app.request(`/api/debts/${otherDebt.id}/payment-requests`, {
+    method: 'POST', token: member,
+    body: { amount: 1, payment_method: 'cash' }
+  })).status, 404);
+  assert.equal(createdGym.status, 201);
 });
 
 test('supplier account payments allocate across invoices and expose debit or credit balances', async (t) => {

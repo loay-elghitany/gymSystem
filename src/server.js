@@ -19,6 +19,8 @@ const roles = {
 const qrCooldownMinutes = 30;
 const occupancyMinutes = 90;
 const exerciseVisualPath = '/assets/male-athlete.svg';
+const paymentReceiptLimit = 512 * 1024;
+const paymentMethods = ['vodafone_cash', 'instapay', 'cash', 'other'];
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -64,6 +66,23 @@ function positiveNumber(value, label, allowZero = false) {
 
 function roundMoney(value) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function paymentReceipt(dataUrl) {
+  if (dataUrl === undefined || dataUrl === null || dataUrl === '') return null;
+  if (typeof dataUrl !== 'string') fail(400, 'صورة الإيصال غير صحيحة');
+  const match = dataUrl.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!match || match[2].length % 4 !== 0) fail(400, 'نوع صورة الإيصال غير مدعوم');
+  const data = Buffer.from(match[2], 'base64');
+  if (!data.length || data.length > paymentReceiptLimit) fail(400, 'حجم صورة الإيصال أكبر من المسموح');
+  const signatures = {
+    'image/png': data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+    'image/jpeg': data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff,
+    'image/webp': data.subarray(0, 4).toString() === 'RIFF' &&
+      data.subarray(8, 12).toString() === 'WEBP'
+  };
+  if (!signatures[match[1]]) fail(400, 'محتوى صورة الإيصال لا يطابق نوع الملف');
+  return { mime: match[1], data };
 }
 
 function positiveInteger(value, label) {
@@ -1655,7 +1674,7 @@ export function createApp(options = {}) {
     }
     const workoutEdit = pathname.match(/^\/api\/workouts\/([^/]+)$/);
     if (method === 'PATCH' && workoutEdit) {
-      requireRole(user, ['owner', 'trainer', 'member']);
+      requireRole(user, ['owner', 'trainer']);
       const workoutId = decodeURIComponent(workoutEdit[1]);
       const workout = db.prepare('SELECT * FROM workout_plans WHERE gym_id = ? AND id = ?')
         .get(user.gym_id, workoutId);
@@ -1664,9 +1683,6 @@ export function createApp(options = {}) {
         const member = db.prepare('SELECT assigned_trainer_id FROM members WHERE gym_id = ? AND id = ?')
           .get(user.gym_id, workout.member_id);
         if (member?.assigned_trainer_id !== user.id) fail(404, 'خطة التدريب غير موجودة');
-      }
-      if (user.role === 'member' && memberForUser(db, user).id !== workout.member_id) {
-        fail(404, 'خطة التدريب غير موجودة');
       }
       const title = body.title === undefined ? workout.title : requiredText(body.title, 'عنوان الخطة');
       const notes = body.notes === undefined ? workout.notes :
@@ -2042,9 +2058,132 @@ export function createApp(options = {}) {
           ...debt,
           payments: db.prepare(`SELECT amount, note, paid_at FROM debt_payments
             WHERE gym_id = ? AND debt_id = ? ORDER BY paid_at DESC`)
-            .all(user.gym_id, debt.id)
+            .all(user.gym_id, debt.id),
+          payment_requests: db.prepare(`SELECT id, amount, payment_method, transfer_reference, status,
+              rejection_reason, reviewed_at, created_at, receipt_mime,
+              CASE WHEN receipt_data IS NULL THEN NULL
+                ELSE '/api/payment-requests/' || id || '/receipt' END AS receipt_url
+            FROM payment_requests WHERE gym_id = ? AND debt_id = ?
+            ORDER BY created_at DESC`).all(user.gym_id, debt.id)
         }));
       return sendJson(response, 200, { debts });
+    }
+    if (method === 'POST' && /^\/api\/debts\/[^/]+\/payment-requests$/.test(pathname)) {
+      requireRole(user, ['member']);
+      const debtId = decodeURIComponent(pathname.split('/')[3]);
+      const member = memberForUser(db, user);
+      const debt = db.prepare(`SELECT * FROM member_debts
+        WHERE gym_id = ? AND id = ? AND member_id = ?`)
+        .get(user.gym_id, debtId, member.id);
+      if (!debt) fail(404, 'الدين غير موجود');
+      if (debt.remaining_amount <= 0 || debt.status === 'paid') fail(409, 'لا يوجد مبلغ مستحق لهذا الدين');
+      const submittedAmount = positiveNumber(body.amount, 'المبلغ المطلوب');
+      const amount = roundMoney(submittedAmount);
+      if (amount !== submittedAmount) fail(400, 'يجب ألا يتجاوز المبلغ منزلتين عشريتين');
+      if (amount > debt.remaining_amount) fail(400, 'المبلغ أكبر من الرصيد المتبقي');
+      if (!paymentMethods.includes(body.payment_method)) fail(400, 'طريقة الدفع غير صحيحة');
+      const transferReference = typeof body.transfer_reference === 'string'
+        ? body.transfer_reference.trim().slice(0, 200) : '';
+      const receipt = paymentReceipt(body.receipt_data);
+      const requestId = id();
+      db.prepare(`INSERT INTO payment_requests
+        (id, gym_id, debt_id, member_id, amount, payment_method, transfer_reference,
+          receipt_mime, receipt_data)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(requestId, user.gym_id, debt.id, member.id, amount, body.payment_method,
+          transferReference, receipt?.mime ?? null, receipt?.data ?? null);
+      return sendJson(response, 201, {
+        payment_request: db.prepare(`SELECT id, gym_id, debt_id, member_id, amount, payment_method,
+            transfer_reference, status, created_at, receipt_mime,
+            CASE WHEN receipt_data IS NULL THEN NULL
+              ELSE '/api/payment-requests/' || id || '/receipt' END AS receipt_url
+          FROM payment_requests WHERE gym_id = ? AND id = ?`).get(user.gym_id, requestId),
+        due_date: debt.due_date
+      });
+    }
+    if (method === 'GET' && pathname === '/api/payment-requests') {
+      requireRole(user, ['owner', 'receptionist']);
+      const requests = db.prepare(`SELECT pr.id, pr.gym_id, pr.debt_id, pr.member_id, pr.amount,
+          pr.payment_method, pr.transfer_reference, pr.status, pr.rejection_reason,
+          pr.reviewed_at, pr.created_at, pr.receipt_mime,
+          d.due_date, d.remaining_amount, d.source_type, u.name AS member_name,
+          CASE WHEN pr.receipt_data IS NULL THEN NULL
+            ELSE '/api/payment-requests/' || pr.id || '/receipt' END AS receipt_url
+        FROM payment_requests pr
+        JOIN member_debts d ON d.gym_id = pr.gym_id AND d.id = pr.debt_id
+        JOIN members m ON m.gym_id = pr.gym_id AND m.id = pr.member_id
+        JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id
+        WHERE pr.gym_id = ? ORDER BY CASE pr.status WHEN 'pending' THEN 0 ELSE 1 END,
+          pr.created_at DESC`).all(user.gym_id);
+      return sendJson(response, 200, { requests });
+    }
+    const paymentReceiptRoute = pathname.match(/^\/api\/payment-requests\/([^/]+)\/receipt$/);
+    if (method === 'GET' && paymentReceiptRoute) {
+      const requestId = decodeURIComponent(paymentReceiptRoute[1]);
+      const receipt = db.prepare(`SELECT member_id, receipt_mime, receipt_data FROM payment_requests
+        WHERE gym_id = ? AND id = ?`).get(user.gym_id, requestId);
+      if (!receipt?.receipt_data) fail(404, 'صورة الإيصال غير موجودة');
+      if (user.role === 'member' && memberForUser(db, user).id !== receipt.member_id) {
+        fail(404, 'صورة الإيصال غير موجودة');
+      } else if (user.role !== 'member') {
+        requireRole(user, ['owner', 'receptionist']);
+      }
+      const image = Buffer.from(receipt.receipt_data);
+      response.writeHead(200, {
+        'content-type': receipt.receipt_mime,
+        'content-length': image.length,
+        'cache-control': 'private, no-store',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox"
+      });
+      response.end(image);
+      return;
+    }
+    const paymentRequestReview = pathname.match(/^\/api\/payment-requests\/([^/]+)$/);
+    if (method === 'PATCH' && paymentRequestReview) {
+      requireRole(user, ['owner', 'receptionist']);
+      const requestId = decodeURIComponent(paymentRequestReview[1]);
+      if (!['approved', 'rejected'].includes(body.status)) fail(400, 'قرار مراجعة الطلب غير صحيح');
+      const rejectionReason = body.status === 'rejected' && typeof body.rejection_reason === 'string'
+        ? body.rejection_reason.trim().slice(0, 1000) : '';
+      const reviewed = runTransaction(db, () => {
+        const paymentRequest = db.prepare(`SELECT * FROM payment_requests
+          WHERE gym_id = ? AND id = ?`).get(user.gym_id, requestId);
+        if (!paymentRequest) fail(404, 'طلب الدفع غير موجود');
+        if (paymentRequest.status !== 'pending') fail(409, 'تمت مراجعة طلب الدفع بالفعل');
+        if (body.status === 'approved') {
+          const debt = db.prepare(`SELECT * FROM member_debts
+            WHERE gym_id = ? AND id = ?`).get(user.gym_id, paymentRequest.debt_id);
+          if (!debt || debt.remaining_amount < paymentRequest.amount) {
+            fail(409, 'الرصيد المتبقي لا يكفي لاعتماد هذا الطلب');
+          }
+          const remaining = roundMoney(debt.remaining_amount - paymentRequest.amount);
+          const paid = roundMoney(debt.paid_amount + paymentRequest.amount);
+          db.prepare(`UPDATE member_debts SET paid_amount = ?, remaining_amount = ?,
+            status = CASE WHEN ? = 0 THEN 'paid'
+              WHEN due_date < date('now') THEN 'overdue' ELSE 'open' END
+            WHERE gym_id = ? AND id = ?`)
+            .run(paid, remaining, remaining, user.gym_id, debt.id);
+          const note = [
+            `Approved ${paymentRequest.payment_method}`,
+            paymentRequest.transfer_reference && `Reference: ${paymentRequest.transfer_reference}`
+          ].filter(Boolean).join(' · ');
+          db.prepare(`INSERT INTO debt_payments (id, gym_id, debt_id, member_id, amount, note)
+            VALUES (?, ?, ?, ?, ?, ?)`)
+            .run(id(), user.gym_id, debt.id, paymentRequest.member_id, paymentRequest.amount, note);
+          if (debt.source_type === 'subscription') {
+            addReferralReward(db, user.gym_id, debt.member_id,
+              debt.member_id, paid, debt.total_amount);
+          }
+        }
+        db.prepare(`UPDATE payment_requests SET status = ?, rejection_reason = ?,
+          reviewed_by = ?, reviewed_at = datetime('now')
+          WHERE gym_id = ? AND id = ? AND status = 'pending'`)
+          .run(body.status, rejectionReason, user.id, user.gym_id, requestId);
+        return db.prepare(`SELECT id, status, rejection_reason, reviewed_at
+          FROM payment_requests WHERE gym_id = ? AND id = ?`).get(user.gym_id, requestId);
+      });
+      return sendJson(response, 200, { payment_request: reviewed });
     }
     const debtEdit = pathname.match(/^\/api\/debts\/([^/]+)$/);
     if (method === 'PATCH' && debtEdit) {
@@ -2067,13 +2206,12 @@ export function createApp(options = {}) {
     }
     const debtPayment = pathname.match(/^\/api\/debts\/([^/]+)\/payments$/);
     if (method === 'POST' && debtPayment) {
-      requireRole(user, ['owner', 'receptionist', 'member']);
+      requireRole(user, ['owner', 'receptionist']);
       const debtId = decodeURIComponent(debtPayment[1]);
       const amount = positiveNumber(body.amount, 'المبلغ المدفوع');
       const debt = db.prepare('SELECT * FROM member_debts WHERE gym_id = ? AND id = ?')
         .get(user.gym_id, debtId);
       if (!debt) fail(404, 'الدين غير موجود');
-      if (user.role === 'member' && memberForUser(db, user).id !== debt.member_id) fail(404, 'الدين غير موجود');
       if (amount > debt.remaining_amount) fail(400, 'المبلغ أكبر من الرصيد المتبقي');
       runTransaction(db, () => {
         const remaining = debt.remaining_amount - amount;

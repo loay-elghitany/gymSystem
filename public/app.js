@@ -43,6 +43,7 @@ let restTimer = null;
 let qrScanner = null;
 let scanActive = false;
 let pendingReceipt = null;
+const paymentReceiptObjectUrls = [];
 
 const token = () => localStorage.getItem("gym_token");
 const t = (text) => localeText(text, language);
@@ -155,7 +156,11 @@ function loginScreen() {
       <header class="landing-nav">
         <a class="landing-brand" href="#landing-home"><span class="brand-mark">ج</span><span>${ar.title}</span></a>
         <nav class="landing-links" aria-label="روابط الصفحة">
-          <a href="#landing-features">المزايا</a><a href="#landing-plans">الباقات</a>
+          <a href="#landing-features">${localeText("المزايا", language)}</a>
+          <a href="#landing-playlist">${localeText("دليل المزايا", language)}</a>
+          <a href="#landing-plans">${localeText("الباقات", language)}</a>
+          <a class="landing-video-link" href="${esc(YOUTUBE_PLAYLIST_URL)}" target="_blank" rel="noopener noreferrer">
+            ${localeText("فيديوهات البرنامج", language)} <span aria-hidden="true">↗</span></a>
         </nav>
         <div class="landing-tools">${themeButton()}${languageButton()}
           <button type="button" class="button" data-open-login>${ar.login}</button></div>
@@ -199,7 +204,7 @@ function loginScreen() {
           <article class="role-card"><span class="role-icon">◉</span><span class="eyebrow">العضو</span><h3>تجربة تدريب متصلة</h3><p>خططك، أهدافك الغذائية، حضورك وتقدمك متاحة من لوحة بسيطة وواضحة.</p><span class="role-detail">خطة · ماكروز · حضور</span></article>
         </div>
       </section>
-      <section class="landing-playlist-section" aria-labelledby="playlist-heading">
+      <section class="landing-playlist-section" id="landing-playlist" aria-labelledby="playlist-heading">
         <div class="section-intro"><span class="eyebrow">${localeText("مكتبة التدريب", language)}</span>
           <h2 id="playlist-heading">${localeText("شاهد قائمة تشغيل البرنامج", language)}</h2>
           <p>${localeText("فيديوهات مختارة تساعدك على متابعة البرنامج خطوة بخطوة.", language)}</p></div>
@@ -310,6 +315,31 @@ function table(rows, headings, rowRenderer) {
 
 function card(title, content, span = "span-6") {
   return `<section class="card ${span}"><h2 class="section-title">${title}</h2>${content}</section>`;
+}
+
+function paymentRequestCards(requests, allowReview = false) {
+  if (!requests.length) {
+    return `<div class="empty">${localeText("لا توجد طلبات دفع", language)}</div>`;
+  }
+  return `<div class="payment-request-list">${requests.map((request) => `
+    <article class="payment-request-card">
+      <div class="member-plan-heading"><strong>${esc(request.member_name || localeText(
+        request.source_type === "store" ? "طلب متجر" : "اشتراك", language))}</strong>
+        <span class="badge ${request.status === "rejected" ? "off" : ""}">${localeText(request.status, language)}</span></div>
+      <p>${localeText("المبلغ المطلوب", language)}: <strong>${money(request.amount)}</strong>
+        · ${localeText("طريقة الدفع", language)}: ${localeText(request.payment_method, language)}</p>
+      <p>${localeText("موعد الاستحقاق", language)}: <strong>${formatDate(request.due_date)}</strong>
+        · ${localeText("المتبقي", language)}: ${money(request.remaining_amount)}</p>
+      ${request.transfer_reference ? `<p>${localeText("مرجع التحويل", language)}: ${esc(request.transfer_reference)}</p>` : ""}
+      ${request.rejection_reason ? `<p class="notice error">${localeText("سبب الرفض", language)}: ${esc(request.rejection_reason)}</p>` : ""}
+      ${request.receipt_url ? `<img class="payment-receipt-preview" data-payment-receipt="${esc(request.id)}"
+        alt="${localeText("معاينة إيصال التحويل", language)}" loading="lazy">` : ""}
+      ${allowReview && request.status === "pending" ? `<div class="actions">
+        <button type="button" class="button small" data-review-payment="${esc(request.id)}" data-status="approved">
+          ${localeText("اعتماد الدفع", language)}</button>
+        <button type="button" class="button danger small" data-review-payment="${esc(request.id)}" data-status="rejected">
+          ${localeText("رفض الطلب", language)}</button></div>` : ""}
+    </article>`).join("")}</div>`;
 }
 
 function stat(label, value) {
@@ -528,10 +558,10 @@ function reportSummary(reports) {
 async function renderOwner() {
   const today = new Date().toISOString().slice(0, 10);
   const firstOfMonth = `${today.slice(0, 7)}-01`;
-  const [members, plans, staff, reports, qr, staffAttendance] = await Promise.all([
+  const [members, plans, staff, reports, qr, staffAttendance, paymentRequests] = await Promise.all([
     api("/api/members"), api("/api/plans"), api("/api/users"),
     api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`), api("/api/reception/qr"),
-    api("/api/staff/attendance")
+    api("/api/staff/attendance"), api("/api/payment-requests")
   ]);
   const trainers = staff.users.filter((item) => item.role === "trainer");
   const staffTable = table(staff.users.filter((item) => item.role !== "owner"),
@@ -625,6 +655,7 @@ async function renderOwner() {
     </section>
     <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-settings" hidden>
       <div class="grid owner-panel-grid">
+        ${card("طلبات اعتماد الدفع", paymentRequestCards(paymentRequests.requests, true), "span-12")}
         ${card("الشكاوى", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
         ${businessModules.referralPanel}
         ${businessModules.reminders}
@@ -660,9 +691,9 @@ function memberForm(plans, trainers, members = []) {
 }
 
 async function renderReception() {
-  const [qr, members, renewals, staffAttendance] = await Promise.all([
+  const [qr, members, renewals, staffAttendance, paymentRequests] = await Promise.all([
     api("/api/reception/qr"), api("/api/members"), api("/api/renewals"),
-    api("/api/staff/attendance")
+    api("/api/staff/attendance"), api("/api/payment-requests")
   ]);
   const plans = (await api("/api/plans")).plans;
   const [storeModule, leaveModule, reminders] = await Promise.all([
@@ -683,6 +714,7 @@ async function renderReception() {
     ${card("تأكيد الحضور المباشر", `<div id="checkin-live" aria-live="polite"><div class="empty">بانتظار عمليات المسح...</div></div>`, "span-8")}
     ${card("تسجيل متدرب جديد", memberForm(plans, [], members.members), "span-6")}
     ${card("قائمة المتدربين", memberRows(members.members, true), "span-6")}
+    ${card("طلبات اعتماد الدفع", paymentRequestCards(paymentRequests.requests, true), "span-12")}
     ${card("تجديدات مستحقة خلال ٧ أيام", table(renewals.renewals, ["المتدرب", "الباقة", "تاريخ الانتهاء", "الحصص"],
       (row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.plan_name)}</td><td>${formatDate(row.end_date)}</td>
         <td>${sessionSummary(row)}</td></tr>`), "span-6")}
@@ -1231,6 +1263,10 @@ async function renderMember() {
         const progress = Math.round(doneSets.size / e.sets * 100);
         const repsInput = Number.parseInt(String(e.reps).replace(/[٠-٩]/g, (digit) =>
           String("٠١٢٣٤٥٦٧٨٩".indexOf(digit))), 10) || 8;
+        const setHistory = e.completed_logs.slice(0, 5).map((log) =>
+          `<li>${formatDate(log.session_date)} · ${localeText("الجولة", language)} ${log.set_number} ·
+            ${number(log.reps_completed)} ${localeText("تكرار", language)} · ${number(log.weight)} ${localeText("كغ", language)}</li>`
+        ).join("");
         return `        <div class="exercise-card workout-exercise" data-workout-day="${esc(e.day_label)}">
           <img class="exercise-visual compact" src="/assets/male-athlete.svg" alt="${localeText("رسم توضيحي لرياضي رجل", language)}">
           <div class="exercise-details"><strong>${esc(localeText(e.day_label, language))} · ${esc(localized(e, "name"))}</strong>
@@ -1240,9 +1276,10 @@ async function renderMember() {
           <p class="hint">${esc(localized(e, "instructions"))} ${esc(e.notes)}</p>
           ${e.alternatives.length ? `<p>${localeText("بدائل:", language)} ${e.alternatives.map((alternative) => `<span title="${esc(localized(alternative, "instructions"))}">${esc(localized(alternative, "name"))}</span>`).join("، ")}</p>` : ""}
           <p>${doneSets.size}/${e.sets} ${localeText("جولات مكتملة", language)}</p>
-          ${nextSet ? `<div class="set-row"><span>الجولة ${nextSet}</span>
-            <input type="number" min="1" value="${repsInput}" data-reps-done="${esc(e.id)}" aria-label="التكرارات المنجزة">
-            <input type="number" min="0" step="0.5" value="${e.target_weight ?? 0}" data-weight-done="${esc(e.id)}" aria-label="الوزن المستخدم">
+          ${setHistory ? `<details class="workout-history"><summary>${localeText("سجل التمرين", language)}</summary><ul>${setHistory}</ul></details>` : ""}
+          ${nextSet ? `<div class="set-row"><span>${localeText("الجولة", language)} ${nextSet}</span>
+            <label>${localeText("التكرارات المنجزة", language)}<input type="number" min="1" value="${repsInput}" data-reps-done="${esc(e.id)}"></label>
+            <label>${localeText("الوزن المستخدم", language)}<input type="number" min="0" step="0.5" value="${e.target_weight ?? 0}" data-weight-done="${esc(e.id)}"></label>
             <button class="button small" data-log-exercise="${esc(e.id)}" data-plan="${esc(plan.id)}"
               data-set="${nextSet}" data-rest="${e.rest_seconds}">✓ ${localeText("تسجيل الجولة", language)}</button></div>` : `<span class="badge">${localeText("اكتملت جولات اليوم", language)}</span>`}
           </div></div>`;
@@ -1264,17 +1301,30 @@ async function renderMember() {
       ${macroProgress(plan.daily_totals, plan.daily_targets)}</article>`).join("") :
     `<div class="empty">${localeText("لم تتم إضافة خطة تغذية بعد", language)}</div>`;
   const attendanceContent = attendanceRows(attendance.checkins);
-  const openDebts = debts.debts.filter((debt) => debt.remaining_amount > 0);
-  const debtContent = openDebts.length ? openDebts.map((debt) => `
+  const memberDebts = debts.debts.filter((debt) =>
+    debt.remaining_amount > 0 || debt.payment_requests.length > 0);
+  const debtContent = memberDebts.length ? memberDebts.map((debt) => `
     <article class="debt-card"><div class="member-plan-heading"><strong>${localeText(debt.source_type === "store" ? "طلب متجر" : "اشتراك", language)}</strong>
       <span class="badge ${debt.status === "overdue" ? "off" : ""}">${localeText(debt.status, language)}</span></div>
       <p>${localeText("المتبقي", language)}: <strong>${money(debt.remaining_amount)}</strong> ·
         ${localeText("موعد الاستحقاق", language)}: ${formatDate(debt.due_date)}</p>
       ${debt.payments.map((payment) => `<small>${money(payment.amount)} · ${formatDate(payment.paid_at.slice(0, 10))}</small>`).join("<br>")}
-      <form class="debt-payment-form" data-debt-payment="${esc(debt.id)}">
-        <label class="field">${localeText("تسديد مبلغ", language)}<input name="amount" type="number" min="0.01"
-          max="${debt.remaining_amount}" step="0.01" required></label>
-        <button type="submit" class="button small" data-debt-payment-submit>${localeText("تسجيل الدفعة", language)}</button></form>
+      ${debt.remaining_amount > 0 ? `<form class="payment-request-form" data-payment-request="${esc(debt.id)}">
+        <div class="form-grid">
+          <label class="field">${localeText("المبلغ المطلوب", language)}<input name="amount" type="number" min="0.01"
+            max="${debt.remaining_amount}" step="0.01" required></label>
+          <label class="field">${localeText("طريقة الدفع", language)}<select name="payment_method" required>
+            ${["vodafone_cash", "instapay", "cash", "other"].map((method) =>
+              `<option value="${method}">${localeText(method, language)}</option>`).join("")}</select></label>
+          <label class="field">${localeText("مرجع التحويل", language)}<input name="transfer_reference" maxlength="200"></label>
+          <label class="field">${localeText("صورة إيصال التحويل (اختياري)", language)}
+            <input name="receipt" type="file" accept="image/png,image/jpeg,image/webp"></label>
+        </div>
+        <button type="submit" class="button small">${localeText("إرسال طلب الدفع", language)}</button></form>` : ""}
+      ${paymentRequestCards(debt.payment_requests.map((request) => ({
+        ...request, source_type: debt.source_type, due_date: debt.due_date,
+        remaining_amount: debt.remaining_amount
+      })))}
     </article>`).join("") : `<div class="empty">${localeText("لا توجد مبالغ مستحقة", language)}</div>`;
   const storeContent = products.products.length ? `
     <form id="member-store-form">
@@ -1456,6 +1506,9 @@ function receiptMarkup(receipt) {
 
 async function renderDashboard() {
   clearInterval(pollTimer);
+  clearInterval(restTimer);
+  for (const objectUrl of paymentReceiptObjectUrls) URL.revokeObjectURL(objectUrl);
+  paymentReceiptObjectUrls.length = 0;
   dashboard = await api("/api/dashboard");
   let page = "";
   if (currentUser.role === "super_admin") page = await renderAdmin();
@@ -1498,6 +1551,8 @@ async function renderDashboard() {
   bindLanguageButton();
   bindThemeButton();
   bindForms();
+  loadPaymentReceiptPreviews(app).catch((error) => toast(error.message, true));
+  if (localStorage.getItem("gym_rest_timer_ends_at")) startRestTimer(0);
   if (pendingReceipt && document.querySelector("#receipt-dialog")) {
     const dialog = document.querySelector("#receipt-dialog");
     document.querySelector("#receipt-content").innerHTML = receiptMarkup(pendingReceipt);
@@ -1786,19 +1841,61 @@ function bindForms() {
       toast(ar.messages.success);
     } catch (error) { toast(error.message, true); }
   }));
-  document.querySelectorAll(".debt-payment-form").forEach((form) => form.addEventListener("submit", async (event) => {
+  document.querySelectorAll(".payment-request-form").forEach((form) => form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!event.isTrusted || !event.submitter?.matches("[data-debt-payment-submit]")) return;
-    const input = form.elements.namedItem("amount");
-    const amount = Number(input.value);
-    if (!Number.isFinite(amount) || amount <= 0 || amount > Number(input.max)) {
-      toast(localeText("يرجى إدخال مبلغ صحيح لا يتجاوز الرصيد المتبقي", language), true);
+    if (form.dataset.submitting === "true") return;
+    const submit = form.querySelector('button[type="submit"]');
+    const originalText = submit.textContent;
+    const file = form.elements.namedItem("receipt").files[0];
+    if (file && (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 512 * 1024)) {
+      toast(localeText("نوع الملف أو حجمه غير مقبول", language), true);
       return;
     }
-    await submitForm(() => api(`/api/debts/${encodeURIComponent(form.dataset.debtPayment)}/payments`, {
-      method: "POST", body: { amount }
-    }));
+    form.dataset.submitting = "true";
+    submit.disabled = true;
+    submit.textContent = localeText("جارٍ الإرسال...", language);
+    try {
+      const data = Object.fromEntries(new FormData(form));
+      const receiptData = file ? await readFileAsDataUrl(file) : undefined;
+      await api(`/api/debts/${encodeURIComponent(form.dataset.paymentRequest)}/payment-requests`, {
+        method: "POST",
+        body: {
+          amount: Number(data.amount),
+          payment_method: data.payment_method,
+          transfer_reference: data.transfer_reference,
+          ...(receiptData ? { receipt_data: receiptData } : {})
+        }
+      });
+      await renderDashboard();
+      toast(localeText("تم إرسال طلب الدفع للمراجعة", language));
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      delete form.dataset.submitting;
+      if (submit.isConnected) {
+        submit.disabled = false;
+        submit.textContent = originalText;
+      }
+    }
   }));
+  document.querySelectorAll("[data-review-payment]").forEach((button) =>
+    button.addEventListener("click", async () => {
+      const status = button.dataset.status;
+      const rejectionReason = status === "rejected"
+        ? prompt(localeText("سبب الرفض (اختياري)", language)) : "";
+      if (status === "rejected" && rejectionReason === null) return;
+      button.disabled = true;
+      try {
+        await api(`/api/payment-requests/${encodeURIComponent(button.dataset.reviewPayment)}`, {
+          method: "PATCH", body: { status, rejection_reason: rejectionReason || "" }
+        });
+        await renderDashboard();
+        toast(localeText(status === "approved" ? "تم اعتماد طلب الدفع" : "تم رفض طلب الدفع", language));
+      } catch (error) {
+        button.disabled = false;
+        toast(error.message, true);
+      }
+    }));
   document.querySelectorAll("#reminder-filter").forEach((form) => form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const before = new FormData(form).get("before");
@@ -2124,6 +2221,9 @@ function bindForms() {
     const exerciseId = button.dataset.logExercise;
     const reps = Number(document.querySelector(`[data-reps-done="${CSS.escape(exerciseId)}"]`).value);
     const weight = Number(document.querySelector(`[data-weight-done="${CSS.escape(exerciseId)}"]`).value);
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = localeText("جارٍ التسجيل...", language);
     try {
       await api(`/api/workouts/${encodeURIComponent(button.dataset.plan)}/exercises/${encodeURIComponent(exerciseId)}/log`, {
         method: "POST", body: { set_number: Number(button.dataset.set), reps_completed: reps, weight }
@@ -2131,7 +2231,11 @@ function bindForms() {
       await renderDashboard();
       startRestTimer(Number(button.dataset.rest));
       toast(localeText("تم تسجيل الجولة", language));
-    } catch (error) { toast(error.message, true); }
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = originalText;
+      toast(error.message, true);
+    }
   }));
   document.querySelectorAll("[data-gym-status]").forEach((button) => button.addEventListener("click", async () => {
     try {
@@ -2236,20 +2340,55 @@ function bindForms() {
   }));
 }
 
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => resolve(String(reader.result)));
+    reader.addEventListener("error", () => reject(new Error(localeText("تعذرت قراءة صورة الإيصال", language))));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function loadPaymentReceiptPreviews(root) {
+  const images = [...root.querySelectorAll("[data-payment-receipt]")];
+  await Promise.all(images.map(async (image) => {
+    try {
+      const response = await fetch(`/api/payment-requests/${encodeURIComponent(image.dataset.paymentReceipt)}/receipt`, {
+        headers: { authorization: `Bearer ${token()}` }
+      });
+      if (!response.ok) throw new Error(localeText("تعذر تحميل صورة الإيصال", language));
+      const objectUrl = URL.createObjectURL(await response.blob());
+      paymentReceiptObjectUrls.push(objectUrl);
+      image.src = objectUrl;
+    } catch (error) {
+      const message = document.createElement("span");
+      message.className = "hint";
+      message.textContent = error.message;
+      image.replaceWith(message);
+    }
+  }));
+}
+
 function startRestTimer(seconds) {
   clearInterval(restTimer);
   const timer = document.querySelector("#rest-timer");
-  if (!timer || seconds <= 0) return;
+  if (!timer) return;
+  if (seconds > 0) {
+    localStorage.setItem("gym_rest_timer_ends_at", String(Date.now() + seconds * 1000));
+  }
+  const endsAt = Number(localStorage.getItem("gym_rest_timer_ends_at"));
+  if (!Number.isFinite(endsAt) || endsAt <= 0) return;
   timer.classList.remove("hidden");
-  let remaining = seconds;
   const update = () => {
-    timer.textContent = `${localeText("راحة متبقية", language)}: ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
-    if (remaining <= 0) {
+    const remaining = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+    if (remaining === 0) {
       clearInterval(restTimer);
+      localStorage.removeItem("gym_rest_timer_ends_at");
+      timer.textContent = localeText("انتهت الراحة، ابدأ الجولة التالية", language);
       toast(localeText("انتهت الراحة، ابدأ الجولة التالية", language));
       return;
     }
-    remaining -= 1;
+    timer.textContent = `${localeText("راحة متبقية", language)}: ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
   };
   update();
   restTimer = setInterval(update, 1000);

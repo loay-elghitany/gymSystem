@@ -24,6 +24,13 @@ test('locale resources provide instant language direction and essential role lab
   assert.equal(localeText('متابعة التجديدات والحصص المنخفضة', 'en'), 'Renewal & low-session follow-ups');
   assert.equal(localeText('شاهد قائمة تشغيل البرنامج', 'en'), 'Explore the program playlist');
   assert.equal(localeText('مشاهدة القائمة على YouTube', 'en'), 'Watch the playlist on YouTube');
+  assert.equal(localeText('فيديوهات البرنامج', 'en'), 'Program Videos / Guide');
+  assert.equal(localeText('دليل المزايا', 'en'), 'Feature Guide');
+  assert.equal(localeText('pending', 'en'), 'Pending');
+  assert.equal(localeText('approved', 'en'), 'Approved');
+  assert.equal(localeText('rejected', 'en'), 'Rejected');
+  assert.equal(localeText('vodafone_cash', 'en'), 'Vodafone Cash');
+  assert.equal(localeText('تم إرسال طلب الدفع للمراجعة', 'en'), 'Payment request submitted for review');
   assert.equal(localeText('تحديث بيانات دخول العضو', 'en'), 'Update member login credentials');
   assert.equal(localeText('تجميد الاشتراك', 'en'), 'Freeze membership');
   assert.equal(localeText('ابدأ الآن / تسجيل الدخول', 'en'), 'Get started / Sign in');
