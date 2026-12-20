@@ -41,6 +41,15 @@ test('locale resources provide instant language direction and essential role lab
   assert.equal(localeText('إضافة منتج للسلة', 'en'), 'Add product to cart');
   assert.equal(localeText('مكملات', 'en'), 'Supplements');
   assert.equal(localeText('إيصال بيع المتجر', 'en'), 'Store sale receipt');
+  assert.equal(localeText('انتهى اشتراكك. حسابك في وضع القراءة فقط.', 'en'),
+    'Your subscription has expired. Your account is read-only.');
+  assert.equal(localeText('للتجديد تواصل مع wep solution عبر واتساب.', 'en'),
+    'To renew, contact wep solution on WhatsApp.');
+  assert.equal(localeText('تجربة مجانية', 'en'), 'Free trial');
+  assert.equal(localeText('حسابات الأعضاء', 'en'), 'Member accounts');
+  assert.equal(localeText('حسابات الأعضاء', 'ar'), 'حسابات الأعضاء');
+  assert.equal(localeDirection('ar'), 'rtl');
+  assert.equal(localeDirection('en'), 'ltr');
   assert.equal(localeText('debtor', 'en'), 'Debtor (gym owes supplier)');
   assert.equal(localeText('creditor', 'ar'), 'دائن لدى المورد');
   assert.equal(localeText('الإجمالي بعد الخصم', 'en'), 'Net total');

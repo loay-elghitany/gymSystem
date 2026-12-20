@@ -34,6 +34,8 @@ const app = document.querySelector("#app");
 const YOUTUBE_PLAYLIST_URL = "https://youtube.com/playlist?list=PLSEnQTFFLUwE&si=q3clO-hozHgoKRSc";
 let language = localStorage.getItem("gym_language") || "ar";
 let currentUser = null;
+let currentCapabilities = {};
+let currentRenewal = null;
 let dashboard = null;
 let theme = localStorage.getItem("gym_theme") || "light";
 let currentFinancialReport = null;
@@ -47,6 +49,13 @@ const paymentReceiptObjectUrls = [];
 
 const token = () => localStorage.getItem("gym_token");
 const t = (text) => localeText(text, language);
+const hasFeature = (feature) => currentCapabilities[feature] !== false;
+const featureLock = (feature) => `<div class="notice plan-lock" role="status">
+  <strong>${localeText("هذه الميزة غير متاحة في خطتك", language)}</strong>
+  <p>${localeText(featureLabels[feature] || feature, language)} ·
+    ${localeText("تواصل مع wep solution لترقية خطتك.", language)}</p>
+  <a class="button secondary" href="${esc(currentRenewal?.whatsapp_url || "https://wa.me/201042475134")}" target="_blank" rel="noopener noreferrer">
+    ${localeText("تواصل عبر واتساب", language)}</a></div>`;
 const localized = (item, key) => item?.[`${key}_${language}`] || item?.[key] || "";
 document.documentElement.dataset.theme = theme;
 document.querySelector("#theme-color")?.setAttribute("content", theme === "dark" ? "#101820" : "#f3f6fa");
@@ -150,6 +159,58 @@ function toast(message, error = false) {
   setTimeout(() => item.remove(), 4500);
 }
 
+const featureLabels = {
+  staff_management: "إدارة الموظفين",
+  payroll_and_leaves: "الرواتب والإجازات",
+  trainer_accounts: "حسابات المدربين",
+  member_accounts: "حسابات الأعضاء",
+  store_pos: "المتجر ونقطة البيع",
+  suppliers: "الموردون",
+  qr_attendance: "الحضور عبر QR",
+  financial_reports: "التقارير المالية",
+  complaints: "الشكاوى"
+};
+
+function publicPlanCards(plans) {
+  return plans.map((plan) => `<article class="plan-card${plan.is_trial ? " featured" : ""}">
+    ${plan.is_trial ? `<span class="plan-ribbon">${localeText("تجربة مجانية", language)}</span>` : ""}
+    <span class="eyebrow">${esc(plan.name)}</span><h3>${plan.is_trial ?
+      localeText("ابدأ تجربتك الآن", language) : localeText("خطة مرنة لناديك", language)}</h3>
+    <div class="plan-quota"><strong>${plan.max_active_members === null ?
+      localeText("سعة مخصصة", language) : number(plan.max_active_members)}</strong>
+      ${localeText("الأعضاء النشطون", language)}</div>
+    <p class="plan-price">${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}
+      · ${plan.is_trial ? `${number(plan.duration_days)} ${localeText("يوم", language)}` :
+        localeText(plan.billing_cycle, language)}</p>
+    <ul>${Object.entries(plan.features).filter(([, enabled]) => enabled)
+      .map(([key]) => `<li>${localeText(featureLabels[key] || key, language)}</li>`).join("")}</ul>
+    <button class="button${plan.is_trial ? "" : " secondary"}" data-open-onboarding
+      data-select-plan="${esc(plan.id)}">${localeText("سجّل ناديك", language)}</button></article>`).join("");
+}
+
+async function loadPublicPlanChoices(selectedId) {
+  const { plans } = await api("/api/public/plans");
+  const select = document.querySelector("#signup-plan");
+  if (select) {
+    select.innerHTML = plans.map((plan) => `<option value="${esc(plan.id)}" ${plan.id === selectedId ? "selected" : ""}>
+      ${esc(plan.name)} — ${plan.is_trial ? localeText("تجربة مجانية", language) : money(plan.price)}</option>`).join("");
+  }
+  const cards = document.querySelector("[data-public-plans]");
+  if (cards) cards.innerHTML = publicPlanCards(plans);
+  document.querySelectorAll("[data-open-onboarding]").forEach((button) => {
+    if (button.dataset.signupBound === "true") return;
+    button.dataset.signupBound = "true";
+    button.addEventListener("click", async () => {
+      try {
+        await loadPublicPlanChoices(button.dataset.selectPlan);
+        document.querySelector("#onboarding-modal")?.showModal();
+      } catch (error) {
+        toast(error.message, true);
+      }
+    });
+  });
+}
+
 function loginScreen() {
   app.innerHTML = `
     <main class="landing-shell">
@@ -225,22 +286,24 @@ function loginScreen() {
       <section class="landing-plans" id="landing-plans">
         <div class="section-intro"><span class="eyebrow">باقات المنصة</span><h2>ابدأ بحجمك. <em>وتوسّع براحتك.</em></h2>
           <p>سعات قابلة للتهيئة، مع فوترة شهرية أو سنوية. تواصل مع فريق المنصة لتحديد السعر والتجهيز.</p></div>
-        <div class="segmented-control billing-switch" role="group" aria-label="دورة الفوترة">
-          <button type="button" class="active" data-plan-billing="monthly">شهري</button><button type="button" data-plan-billing="annual">سنوي</button>
-        </div>
-        <div class="plan-grid">
-          <article class="plan-card"><span class="eyebrow">انطلاقة</span><h3>للنادي الصاعد</h3><div class="plan-quota">حتى <strong>${language === "ar" ? "١٠٠" : "100"}</strong> عضو</div><ul><li>إدارة الأعضاء والاشتراكات</li><li>حضور QR وإشغال مباشر</li><li>خطط التدريب والتغذية</li></ul><button class="button secondary" data-open-onboarding>استفسر عن الباقة</button></article>
-          <article class="plan-card featured"><span class="plan-ribbon">الأكثر تكاملًا</span><span class="eyebrow">أداء</span><h3>لنادٍ في نمو</h3><div class="plan-quota">حتى <strong>${language === "ar" ? "٥٠٠" : "500"}</strong> عضو</div><ul><li>كل مزايا انطلاقة</li><li>متجر ونقطة بيع</li><li>إدارة الموظفين والرواتب</li><li>تقارير مالية وتشغيلية</li></ul><button class="button" data-open-onboarding>استفسر عن الباقة</button></article>
-          <article class="plan-card"><span class="eyebrow">مؤسسات</span><h3>لشبكة أندية</h3><div class="plan-quota"><strong>سعة مخصصة</strong></div><ul><li>تهيئة حسب احتياجك</li><li>حدود أعضاء مرنة</li><li>إدارة موحدة لكل موقع</li></ul><button class="button secondary" data-open-onboarding>تواصل للتجهيز</button></article>
-        </div>
-        <p class="billing-note" data-billing-copy>متاح بفوترة شهرية · السعر يحدد حسب إعدادات المنصة</p>
+        <div class="plan-grid" data-public-plans><div class="empty">${localeText("جارٍ تحميل الخطط...", language)}</div></div>
+        <p class="billing-note" data-billing-copy>${localeText("اختر خطتك وابدأ التسجيل مباشرة", language)}</p>
       </section>
       <footer class="landing-footer"><a class="landing-brand" href="#landing-home"><span class="brand-mark">ج</span><span>${ar.title}</span></a>
         <span>خصوصية كل نادٍ محفوظة. تجربة واحدة، فريق كامل.</span><button type="button" class="button secondary small" data-open-login>تسجيل الدخول</button></footer>
       <dialog class="app-dialog onboarding-dialog" id="onboarding-modal">
-        <button type="button" class="dialog-close" data-close-dialog aria-label="إغلاق">×</button><span class="eyebrow">الخطوة التالية</span>
-        <h2>لنجهّز مساحة ناديك</h2><p>تُنشأ حسابات الأندية من خلال مدير المنصة لضمان إعداد آمن للمالك وسعة الأعضاء. سجّل الدخول أو تواصل مع مسؤول المنصة لديك لبدء التجهيز.</p>
-        <div class="actions"><button type="button" class="button" data-onboarding-login>تسجيل الدخول</button><button type="button" class="button secondary" data-close-dialog>العودة للباقات</button></div>
+        <button type="button" class="dialog-close" data-close-dialog aria-label="إغلاق">×</button>
+        <span class="eyebrow">${localeText("التسجيل الذاتي", language)}</span><h2>${localeText("سجّل ناديك", language)}</h2>
+        <p>${localeText("أنشئ حساب النادي واختر تجربة مجانية أو خطة مدفوعة.", language)}</p>
+        <form id="signup-form" class="form-grid">
+          <label class="field">${localeText("اسم الجيم", language)}<input name="gym_name" required></label>
+          <label class="field">${localeText("اسم صاحب الجيم", language)}<input name="owner_name" required></label>
+          <label class="field">${localeText("اسم المستخدم", language)}<input name="username" autocomplete="username" required></label>
+          <label class="field">${localeText("كلمة المرور", language)}<input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+          <label class="field full">${localeText("اختر خطة المنصة", language)}<select id="signup-plan" name="platform_plan_id" required></select></label>
+          <div class="field full"><button class="button landing-primary">${localeText("إنشاء حساب النادي", language)}</button></div>
+        </form>
+        <div id="signup-result" aria-live="polite"></div>
       </dialog>
       <dialog class="app-dialog login-modal" id="login-modal">
         <button type="button" class="dialog-close" data-close-dialog aria-label="إغلاق">×</button>
@@ -263,21 +326,9 @@ function loginScreen() {
   document.querySelectorAll("[data-open-login]").forEach((button) => button.addEventListener("click", () => {
     document.querySelector("#login-modal")?.showModal();
   }));
-  document.querySelectorAll("[data-open-onboarding]").forEach((button) => button.addEventListener("click", () => {
-    document.querySelector("#onboarding-modal")?.showModal();
-  }));
+  loadPublicPlanChoices().catch((error) => toast(error.message, true));
   document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => {
     button.closest("dialog")?.close();
-  }));
-  document.querySelector("[data-onboarding-login]")?.addEventListener("click", () => {
-    document.querySelector("#onboarding-modal")?.close();
-    document.querySelector("#login-modal")?.showModal();
-  });
-  document.querySelectorAll("[data-plan-billing]").forEach((button) => button.addEventListener("click", () => {
-    document.querySelectorAll("[data-plan-billing]").forEach((item) => item.classList.toggle("active", item === button));
-    const annual = button.dataset.planBilling === "annual";
-    document.querySelector("[data-billing-copy]").textContent = localeText(
-      annual ? "متاح بفوترة سنوية · السعر يحدد حسب إعدادات المنصة" : "متاح بفوترة شهرية · السعر يحدد حسب إعدادات المنصة", language);
   }));
   document.querySelector("[data-preview-checkin]")?.addEventListener("click", (event) => {
     const count = document.querySelector("[data-preview-count]");
@@ -297,12 +348,45 @@ function loginScreen() {
       const result = await api("/api/auth/login", { method: "POST", body: form });
       localStorage.setItem("gym_token", result.token);
       currentUser = result.user;
+      currentCapabilities = result.capabilities || {};
+      currentRenewal = result.renewal || null;
       await renderDashboard();
       await checkPendingQr();
     } catch (error) {
       const notice = document.querySelector("#login-error");
       notice.textContent = localeText(error.message, language);
       notice.classList.remove("hidden");
+    }
+  });
+  document.querySelector("#signup-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = Object.fromEntries(new FormData(form));
+    data.language = language;
+    const output = document.querySelector("#signup-result");
+    output.innerHTML = "";
+    try {
+      const result = await api("/api/public/register", { method: "POST", body: data });
+      if (result.trial) {
+        localStorage.setItem("gym_token", result.token);
+        currentUser = result.user;
+        currentCapabilities = result.capabilities || {};
+        currentRenewal = result.renewal;
+        document.querySelector("#onboarding-modal")?.close();
+        await renderDashboard();
+        return;
+      }
+      output.innerHTML = `<div class="notice">${localeText("تم تسجيل طلب خطتك المدفوعة. أكمل طلب التفعيل بالتواصل معنا.", language)}
+        <p>${localeText("اسم الجيم", language)}: <strong>${esc(result.gym_name)}</strong> ·
+          ${localeText("اسم المستخدم", language)}: <strong>${esc(result.username)}</strong> ·
+          ${localeText("الخطة", language)}: <strong>${esc(result.plan_name)}</strong></p>
+        <div class="actions"><a class="button" href="${esc(result.whatsapp_url)}" target="_blank" rel="noopener noreferrer">
+          ${localeText("متابعة عبر واتساب", language)}</a>
+          ${result.messenger_url ? `<a class="button secondary" href="${esc(result.messenger_url)}" target="_blank" rel="noopener noreferrer">
+            ${localeText("متابعة عبر ماسنجر", language)}</a>` : ""}</div></div>`;
+      form.reset();
+    } catch (error) {
+      output.innerHTML = `<div class="notice error" role="alert">${esc(error.message)}</div>`;
     }
   });
 }
@@ -559,9 +643,14 @@ async function renderOwner() {
   const today = new Date().toISOString().slice(0, 10);
   const firstOfMonth = `${today.slice(0, 7)}-01`;
   const [members, plans, staff, reports, qr, staffAttendance, paymentRequests] = await Promise.all([
-    api("/api/members"), api("/api/plans"), api("/api/users"),
-    api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`), api("/api/reception/qr"),
-    api("/api/staff/attendance"), api("/api/payment-requests")
+    hasFeature("member_accounts") ? api("/api/members") : Promise.resolve({ members: [] }),
+    hasFeature("member_accounts") ? api("/api/plans") : Promise.resolve({ plans: [] }),
+    hasFeature("staff_management") ? api("/api/users") : Promise.resolve({ users: [] }),
+    hasFeature("financial_reports") ?
+      api(`/api/reports/financial?from=${firstOfMonth}&to=${today}`) : Promise.resolve(null),
+    hasFeature("qr_attendance") ? api("/api/reception/qr") : Promise.resolve(null),
+    hasFeature("staff_management") ? api("/api/staff/attendance") : Promise.resolve({ attendance: [] }),
+    hasFeature("member_accounts") ? api("/api/payment-requests") : Promise.resolve({ requests: [] })
   ]);
   const trainers = staff.users.filter((item) => item.role === "trainer");
   const staffTable = table(staff.users.filter((item) => item.role !== "owner"),
@@ -595,7 +684,7 @@ async function renderOwner() {
       <td>${formatDate(sub.end_date)}</td><td>${sessionSummary(sub)}</td>
       <td><button type="button" class="button small secondary" data-renew="${esc(member.id)}">${localeText("تجديد", language)}</button></td></tr>`;
   });
-  const packagePanel = `${card("إضافة باقة اشتراك", `<form id="plan-form" class="form-grid">
+  const packagePanel = hasFeature("member_accounts") ? `${card("إضافة باقة اشتراك", `<form id="plan-form" class="form-grid">
       <label class="field">اسم الباقة<input name="name" required placeholder="اشتراك شهري مفتوح"></label>
       <label class="field">المدة بالأيام<input name="duration_days" type="number" min="1" value="30" required></label>
       <label class="field">عدد الحصص <span class="hint">اتركه فارغًا للاشتراك المفتوح</span><input name="total_sessions" type="number" min="1"></label>
@@ -612,13 +701,14 @@ async function renderOwner() {
           ${p.status === "active" ? "إيقاف" : "تفعيل"}</button></td></tr>`)}</div>`, "span-12")}
     ${card("تسجيل متدرب جديد", memberForm(plans.plans.filter((plan) => plan.status === "active"), trainers, members.members), "span-6")}
     ${card("الأعضاء والاشتراكات", memberRows(members.members, true), "span-6")}
-    ${card("قائمة المتابعة", followUpTable, "span-12")}`;
+    ${card("قائمة المتابعة", followUpTable, "span-12")}` : featureLock("member_accounts");
   const staffForm = `<form id="staff-form" class="form-grid">
       <label class="field">${ar.name}<input name="name" required></label>
       <label class="field">${ar.username}<input name="username" required></label>
       <label class="field">${ar.password}<input name="password" type="password" minlength="8" required></label>
       <label class="field">${localeText("الهاتف", language)}<input name="phone" type="tel"></label>
-      <label class="field">الدور<select name="role"><option value="receptionist">الاستقبال</option><option value="trainer">المدرب</option></select></label>
+      <label class="field">الدور<select name="role"><option value="receptionist">الاستقبال</option>
+        ${hasFeature("trainer_accounts") ? `<option value="trainer">المدرب</option>` : ""}</select></label>
       <label class="field">${localeText("الراتب الأساسي", language)}<input name="base_salary" type="number" min="0" step="0.01" value="0"></label>
       <label class="field">${localeText("نسبة العمولة", language)} (%)<input name="commission_rate" type="number" min="0" max="100" step="0.1" value="0"></label>
       <label class="field">${localeText("دورة الدفع", language)}<select name="pay_cycle"><option value="monthly">${localeText("شهري", language)}</option>
@@ -635,10 +725,11 @@ async function renderOwner() {
     </nav>
     <section class="workspace-panel active owner-panel" role="tabpanel" data-tab-panel="owner-financials">
       <div class="grid owner-panel-grid">
-        ${card("التقارير المالية والتشغيلية", `<form id="report-filter" class="form-grid">
+        ${hasFeature("financial_reports") ? card("التقارير المالية والتشغيلية", `<form id="report-filter" class="form-grid">
           <label class="field">من تاريخ<input type="date" name="from" value="${firstOfMonth}" required></label>
           <label class="field">إلى تاريخ<input type="date" name="to" value="${today}" required></label>
-          <button class="button">تحديث التقرير</button></form><div id="report-results">${reportSummary(reports)}</div>`, "span-8")}
+          <button class="button">تحديث التقرير</button></form><div id="report-results">${reportSummary(reports)}</div>`, "span-8") :
+          `<div class="span-8">${featureLock("financial_reports")}</div>`}
         <div class="span-4">${businessModules.expenses}</div>
       </div>
     </section>
@@ -649,18 +740,23 @@ async function renderOwner() {
       ${businessModules.store}
     </section>
     <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-staff" hidden>
-      <div class="grid owner-panel-grid">${card("إضافة موظف", staffForm + `<hr>${staffTable}`, "span-6")}
+      ${hasFeature("staff_management") ? `<div class="grid owner-panel-grid">
+        ${card("إضافة موظف", staffForm + `<hr>${staffTable}`, "span-6")}
         <div class="span-6 owner-staff-modules">${businessModules.people}</div>
-        ${card("سجل حضور الموظفين", staffAttendanceTable(staffAttendance.attendance), "span-12")}</div>
+        ${card("سجل حضور الموظفين", staffAttendanceTable(staffAttendance.attendance), "span-12")}</div>` :
+        featureLock("staff_management")}
     </section>
     <section class="workspace-panel owner-panel" role="tabpanel" data-tab-panel="owner-settings" hidden>
       <div class="grid owner-panel-grid">
-        ${card("طلبات اعتماد الدفع", paymentRequestCards(paymentRequests.requests, true), "span-12")}
-        ${card("الشكاوى", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
+        ${hasFeature("member_accounts") ? card("طلبات اعتماد الدفع", paymentRequestCards(paymentRequests.requests, true), "span-12") :
+          featureLock("member_accounts")}
+        ${hasFeature("complaints") ? card("الشكاوى", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6") :
+          featureLock("complaints")}
         ${businessModules.referralPanel}
         ${businessModules.reminders}
-        ${card("نظرة عامة ورمز الجيم", `<div class="center"><img class="qr" src="${qr.qr_code}" alt="رمز QR ثابت لتسجيل الحضور">
-          <p class="hint">${esc(qr.gym_name)} · ${localeText("رمز استقبال ثابت", language)}</p></div>`, "span-6")}
+        ${hasFeature("qr_attendance") ? card("نظرة عامة ورمز الجيم", `<div class="center"><img class="qr" src="${qr.qr_code}" alt="رمز QR ثابت لتسجيل الحضور">
+          <p class="hint">${esc(qr.gym_name)} · ${localeText("رمز استقبال ثابت", language)}</p></div>`, "span-6") :
+          featureLock("qr_attendance")}
       </div>
     </section>
   </div>`;
@@ -691,9 +787,15 @@ function memberForm(plans, trainers, members = []) {
 }
 
 async function renderReception() {
+  if (!hasFeature("member_accounts")) {
+    const leaveModule = hasFeature("payroll_and_leaves") ? await renderStaffLeaveModule() : "";
+    return `<div class="span-12">${featureLock("member_accounts")}</div>${leaveModule}`;
+  }
   const [qr, members, renewals, staffAttendance, paymentRequests] = await Promise.all([
-    api("/api/reception/qr"), api("/api/members"), api("/api/renewals"),
-    api("/api/staff/attendance"), api("/api/payment-requests")
+    hasFeature("qr_attendance") ? api("/api/reception/qr") : Promise.resolve(null),
+    api("/api/members"), api("/api/renewals"),
+    hasFeature("staff_management") ? api("/api/staff/attendance") : Promise.resolve({ attendance: [] }),
+    api("/api/payment-requests")
   ]);
   const plans = (await api("/api/plans")).plans;
   const [storeModule, leaveModule, reminders] = await Promise.all([
@@ -708,9 +810,10 @@ async function renderReception() {
       (sub.remaining_sessions !== null && Number(sub.remaining_sessions) <= 3);
   });
   return `
-    ${card("رمز الاستقبال الثابت", `<div class="center"><img class="qr" src="${qr.qr_code}" alt="رمز QR ثابت لتسجيل الحضور">
+    ${hasFeature("qr_attendance") ? card("رمز الاستقبال الثابت", `<div class="center"><img class="qr" src="${qr.qr_code}" alt="رمز QR ثابت لتسجيل الحضور">
       <p class="hint">${esc(qr.gym_name)} — يُمسح من حساب المتدرب بعد تسجيل الدخول</p>
-      <button id="copy-qr" class="button secondary" type="button">نسخ رابط الرمز</button></div>`, "span-4")}
+      <button id="copy-qr" class="button secondary" type="button">نسخ رابط الرمز</button></div>`, "span-4") :
+      featureLock("qr_attendance")}
     ${card("تأكيد الحضور المباشر", `<div id="checkin-live" aria-live="polite"><div class="empty">بانتظار عمليات المسح...</div></div>`, "span-8")}
     ${card("تسجيل متدرب جديد", memberForm(plans, [], members.members), "span-6")}
     ${card("قائمة المتدربين", memberRows(members.members, true), "span-6")}
@@ -722,9 +825,11 @@ async function renderReception() {
       (member) => `<tr><td>${esc(member.name)}</td><td>${formatDate(member.subscription.end_date)}</td>
         <td>${sessionSummary(member.subscription)}</td><td><button type="button" class="button secondary small" data-renew="${esc(member.id)}">${localeText("تجديد", language)}</button></td></tr>`), "span-6")}
     ${card("شكاوى المتدربين", `<div id="complaints">جارٍ تحميل الشكاوى...</div>`, "span-6")}
-    ${card("تسجيل حضور الموظف عبر QR", `<button type="button" class="button" id="scan-qr">${localeText(
-      "مسح QR لتسجيل الحضور أو الانصراف", language)}</button><div id="member-checkin-result" aria-live="polite"></div>`, "span-6")}
-    ${card("سجل حضور الموظفين", staffAttendanceTable(staffAttendance.attendance), "span-12")}
+    ${hasFeature("staff_management") ? card("تسجيل حضور الموظف عبر QR", `<button type="button" class="button" id="scan-qr">${localeText(
+      "مسح QR لتسجيل الحضور أو الانصراف", language)}</button><div id="member-checkin-result" aria-live="polite"></div>`, "span-6") :
+      featureLock("staff_management")}
+    ${hasFeature("staff_management") ? card("سجل حضور الموظفين", staffAttendanceTable(staffAttendance.attendance), "span-12") :
+      featureLock("staff_management")}
     <div class="span-12 workspace" data-tab-root="reception-tools">
       <nav class="workspace-tabs" role="tablist" aria-label="${localeText("أدوات الاستقبال", language)}">
         <button class="workspace-tab active" role="tab" aria-selected="true" data-tab="reception-store">${localeText("المتجر ونقطة البيع", language)}</button>
@@ -767,9 +872,13 @@ function memberStoreLine(products) {
 }
 
 async function renderStoreModule() {
+  if (!hasFeature("store_pos")) return featureLock("store_pos");
   const [inventory, sales, members, suppliers, purchases, trainers] = await Promise.all([
-    api("/api/store/products"), api("/api/store/sales"), api("/api/members"),
-    api("/api/suppliers"), api("/api/supplier-purchases"), api("/api/store/trainers")
+    api("/api/store/products"), api("/api/store/sales"),
+    hasFeature("member_accounts") ? api("/api/members") : Promise.resolve({ members: [] }),
+    hasFeature("suppliers") ? api("/api/suppliers") : Promise.resolve({ suppliers: [] }),
+    hasFeature("suppliers") ? api("/api/supplier-purchases") : Promise.resolve({ purchases: [] }),
+    hasFeature("trainer_accounts") ? api("/api/store/trainers") : Promise.resolve({ trainers: [] })
   ]);
   const products = inventory.products;
   const inventoryTable = table(products, [
@@ -861,12 +970,12 @@ async function renderStoreModule() {
     ${card("الأكثر مبيعًا", table(sales.top_items, [localeText("المنتج", language), localeText("الكمية المباعة", language), localeText("الإيراد", language)],
       (item) => `<tr><td>${esc(localized(item, "name"))}</td><td>${number(item.quantity_sold)}</td><td>${money(item.revenue)}</td></tr>`), "span-6")}
     ${card("سجل مبيعات المتجر", salesTable, "span-12")}
-    ${card("الموردون", `<form id="supplier-form" class="form-grid">
+    ${hasFeature("suppliers") ? card("الموردون", `<form id="supplier-form" class="form-grid">
       <label class="field">${localeText("اسم المورد", language)}<input name="name" required></label>
       <label class="field">${localeText("الهاتف", language)}<input name="phone" type="tel"></label>
       <label class="field full">${localeText("ملاحظات", language)}<input name="notes"></label>
-      <button class="button">${localeText("إضافة مورد", language)}</button></form>${supplierTable}`, "span-6")}
-    ${card("فاتورة شراء مخزون", `<form id="supplier-purchase-form" class="form-grid">
+      <button class="button">${localeText("إضافة مورد", language)}</button></form>${supplierTable}`, "span-6") : ""}
+    ${hasFeature("suppliers") ? card("فاتورة شراء مخزون", `<form id="supplier-purchase-form" class="form-grid">
       <label class="field">${localeText("المورد", language)}<select name="supplier_id" required>${supplierOptions}</select></label>
       <label class="field">${localeText("المنتج", language)}<select name="product_id" required>${products.map((product) =>
         `<option value="${esc(product.id)}">${esc(localized(product, "name"))}</option>`).join("")}</select></label>
@@ -874,7 +983,7 @@ async function renderStoreModule() {
       <label class="field">${localeText("تكلفة الوحدة", language)}<input name="unit_cost" type="number" min="0" step="0.01" required></label>
       <label class="field">${localeText("ملاحظات", language)}<input name="notes"></label>
       <button class="button" ${suppliers.suppliers.length ? "" : "disabled"}>${localeText("حفظ الفاتورة", language)}</button>
-    </form>${purchaseTable}`, "span-6")}
+    </form>${purchaseTable}`, "span-6") : featureLock("suppliers")}
     <dialog class="app-dialog receipt-dialog" id="receipt-dialog">
       <button type="button" class="dialog-close" data-close-dialog aria-label="${localeText("إغلاق", language)}">×</button>
       <div id="receipt-content"></div>
@@ -916,6 +1025,7 @@ function bindReminderLogs(root = document) {
 }
 
 async function renderRemindersModule() {
+  if (!hasFeature("member_accounts")) return featureLock("member_accounts");
   const until = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
   const result = await api(`/api/reminders?before=${until}&lang=${language}`);
   return card("تذكيرات الأعضاء", `<p class="hint">${localeText("روابط واتساب مباشرة، دون إرسال تلقائي أو خدمات خارجية.", language)}</p>
@@ -928,8 +1038,12 @@ async function renderRemindersModule() {
 async function renderOwnerModules() {
   const today = new Date().toISOString().slice(0, 10);
   const month = today.slice(0, 7);
+  const payrollEnabled = hasFeature("payroll_and_leaves");
   const [staffResult, leaves, payroll, expenses] = await Promise.all([
-    api("/api/users"), api("/api/leaves"), api(`/api/payroll?month=${month}`), api("/api/expenses")
+    hasFeature("staff_management") ? api("/api/users") : Promise.resolve({ users: [] }),
+    payrollEnabled ? api("/api/leaves") : Promise.resolve({ requests: [], balances: [] }),
+    payrollEnabled ? api(`/api/payroll?month=${month}`) : Promise.resolve({ payroll: [] }),
+    hasFeature("financial_reports") ? api("/api/expenses") : Promise.resolve({ expenses: [] })
   ]);
   const staff = staffResult.users.filter((item) => ["trainer", "receptionist"].includes(item.role));
   const compensationTable = table(staff, [
@@ -970,10 +1084,12 @@ async function renderOwnerModules() {
   ], (item) => `<tr><td>${formatDate(item.expense_date)}</td><td>${localeText(item.category, language)}</td>
     <td>${esc(item.description)}</td><td>${money(item.amount)}</td></tr>`);
   const [store, referralSettings, reminders] = await Promise.all([
-    renderStoreModule(), api("/api/referrals/settings"), renderRemindersModule()
+    hasFeature("store_pos") ? renderStoreModule() : Promise.resolve(featureLock("store_pos")),
+    hasFeature("member_accounts") ? api("/api/referrals/settings") : Promise.resolve(null),
+    hasFeature("member_accounts") ? renderRemindersModule() : Promise.resolve(featureLock("member_accounts"))
   ]);
-  const settings = referralSettings.settings;
-  const referralPanel = card("برنامج مكافآت الإحالة", `<form id="referral-settings-form" class="form-grid">
+  const settings = referralSettings?.settings;
+  const referralPanel = settings ? card("برنامج مكافآت الإحالة", `<form id="referral-settings-form" class="form-grid">
       <label class="template-save-toggle"><input type="checkbox" name="enabled" value="true"
         ${settings.enabled ? "checked" : ""}>${localeText("تفعيل برنامج الإحالة", language)}</label>
       <label class="field">${localeText("مبلغ المكافأة", language)}<input name="bonus_amount" type="number" min="0"
@@ -984,8 +1100,9 @@ async function renderOwnerModules() {
       <label class="field">${localeText("شرط التفعيل", language)}<select name="activation_rule">
         <option value="first_payment" ${settings.activation_rule === "first_payment" ? "selected" : ""}>${localeText("أول دفعة", language)}</option>
         <option value="full_payment" ${settings.activation_rule === "full_payment" ? "selected" : ""}>${localeText("سداد كامل الاشتراك", language)}</option></select></label>
-      <button class="button">${localeText("حفظ الإعدادات", language)}</button></form>`, "span-12");
-  const people = `${card("ملفات الرواتب والعمولات", `<p class="hint">${localeText(
+      <button class="button">${localeText("حفظ الإعدادات", language)}</button></form>`, "span-12") :
+    featureLock("member_accounts");
+  const people = payrollEnabled ? `${card("ملفات الرواتب والعمولات", `<p class="hint">${localeText(
     "يُحدد الراتب الأساسي ودورة الدفع الأجر الثابت، وتُضاف عمولات المبيعات والمكافآت وتُطرح الخصومات ضمن مستحقات الشهر المحدد.", language)}</p>${compensationTable}`, "span-12")}
       ${card("ملخص الرواتب الشهرية", `<form id="payroll-month-form" class="inline-month-form">
         <label class="field">${localeText("الشهر", language)}<input name="month" type="month" value="${month}" required></label>
@@ -1002,8 +1119,8 @@ async function renderOwnerModules() {
           <label class="field full">${localeText("الوصف", language)}<input name="description" required></label>
           <button class="button">${localeText("إضافة تعديل", language)}</button></form>`, "span-12")}
       ${card("أرصدة الإجازات المعتمدة", leaveBalances, "span-6")}
-      ${card("طلبات الإجازة والسجل", leaveTable, "span-12")}`;
-  const expensePanel = `${card("تسجيل مصروف تشغيلي", `<form id="expense-form" class="form-grid">
+      ${card("طلبات الإجازة والسجل", leaveTable, "span-12")}` : featureLock("payroll_and_leaves");
+  const expensePanel = hasFeature("financial_reports") ? `${card("تسجيل مصروف تشغيلي", `<form id="expense-form" class="form-grid">
         <label class="field">${localeText("التصنيف", language)}<select name="category">
           ${["rent", "utilities", "maintenance", "marketing", "supplies", "other"].map((category) =>
             `<option value="${category}">${localeText(category, language)}</option>`).join("")}</select></label>
@@ -1012,11 +1129,12 @@ async function renderOwnerModules() {
         <label class="field">${localeText("الوصف", language)}<input name="description" required></label>
         <button class="button">${localeText("حفظ المصروف", language)}</button>
       </form>`, "span-12")}
-      ${card("سجل المصروفات", expenseTable, "span-12")}`;
+      ${card("سجل المصروفات", expenseTable, "span-12")}` : featureLock("financial_reports");
   return { store, people, expenses: expensePanel, reminders, referralPanel };
 }
 
 async function renderStaffLeaveModule() {
+  if (!hasFeature("payroll_and_leaves")) return featureLock("payroll_and_leaves");
   const leaves = await api("/api/leaves");
   return `<div class="span-12 workspace">
     ${card("طلب إجازة", `<form id="leave-request-form" class="form-grid">
@@ -1080,6 +1198,7 @@ function staffAttendanceTable(attendance) {
 }
 
 function trainerStore(products) {
+  if (!hasFeature("store_pos")) return featureLock("store_pos");
   const availableProducts = products.filter((product) => product.stock_quantity > 0);
   return card("متجر الجيم للموظفين", products.length ? `<form id="trainer-store-form" class="form-grid">
     <label class="field">${localeText("المنتج", language)}<select name="product_id" required>
@@ -1096,9 +1215,15 @@ function trainerStore(products) {
 }
 
 async function renderTrainer() {
+  if (!hasFeature("trainer_accounts") || !hasFeature("member_accounts")) {
+    return `<div class="span-12">${featureLock(!hasFeature("trainer_accounts") ?
+      "trainer_accounts" : "member_accounts")}</div>`;
+  }
   const [members, exercises, templates, foods, leavePanel, attendance, inventory] = await Promise.all([
     api("/api/members"), api("/api/exercises"), api("/api/workout-templates"), api("/api/foods"),
-    renderStaffLeaveModule(), api("/api/staff/attendance"), api("/api/store/products")
+    renderStaffLeaveModule(),
+    hasFeature("staff_management") ? api("/api/staff/attendance") : Promise.resolve({ attendance: [] }),
+    hasFeature("store_pos") ? api("/api/store/products") : Promise.resolve({ products: [] })
   ]);
   const openAttendance = attendance.attendance.find((item) => !item.checked_out_at);
   const memberOptions = members.members.map((member) =>
@@ -1117,7 +1242,7 @@ async function renderTrainer() {
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-libraries">${localeText("المكتبات", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-store">${localeText("المتجر", language)}</button>
         <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-leave">${localeText("الإجازات", language)}</button>
-        <button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-attendance">${localeText("حضور الموظفين", language)}</button>
+        ${hasFeature("staff_management") ? `<button type="button" class="workspace-tab" role="tab" aria-selected="false" data-tab="trainer-attendance">${localeText("حضور الموظفين", language)}</button>` : ""}
       </nav>
       <section class="workspace-panel active" role="tabpanel" data-tab-panel="trainer-members">
         ${card("المتدربون المسندون إليك", `<label class="field member-search-label">${localeText("بحث بالاسم أو اسم المستخدم", language)}
@@ -1220,12 +1345,13 @@ async function renderTrainer() {
         ${trainerStore(inventory.products)}
       </section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="trainer-attendance" hidden>
+        ${hasFeature("staff_management") ? `
         ${card("تسجيل حضور الموظف عبر QR", `<p>${localeText(openAttendance
           ? "حالة الحضور: داخل الجيم" : "حالة الحضور: غير مسجل دخول", language)}</p>
           <button type="button" class="button" id="scan-qr">${localeText(openAttendance
             ? "مسح QR لتسجيل الخروج" : "مسح QR لتسجيل الدخول", language)}</button>
           <div id="member-checkin-result" aria-live="polite"></div>`, "span-6")}
-        ${card("سجل حضوري", staffAttendanceTable(attendance.attendance), "span-12")}
+        ${card("سجل حضوري", staffAttendanceTable(attendance.attendance), "span-12")}` : featureLock("staff_management")}
       </section>
     </div>
     <dialog class="camera-modal" id="camera-modal">
@@ -1245,12 +1371,16 @@ async function renderTrainer() {
 }
 
 async function renderMember() {
+  if (!hasFeature("member_accounts")) return `<div class="span-12">${featureLock("member_accounts")}</div>`;
   const memberId = dashboard.member_id;
   const [workouts, nutrition, exercises, complaints, attendance, debts, products, referrals] = await Promise.all([
     api(`/api/members/${encodeURIComponent(memberId)}/workouts`),
     api(`/api/members/${encodeURIComponent(memberId)}/nutrition`),
-    api("/api/exercises"), api("/api/complaints"), api("/api/checkins/mine")
-    , api(`/api/members/${encodeURIComponent(memberId)}/debts`), api("/api/store/products"),
+    api("/api/exercises"),
+    hasFeature("complaints") ? api("/api/complaints") : Promise.resolve({ complaints: [] }),
+    hasFeature("qr_attendance") ? api("/api/checkins/mine") : Promise.resolve({ checkins: [] }),
+    api(`/api/members/${encodeURIComponent(memberId)}/debts`),
+    hasFeature("store_pos") ? api("/api/store/products") : Promise.resolve({ products: [] }),
     api("/api/referrals/mine")
   ]);
   const workoutContent = workouts.workouts.length ? workouts.workouts.map((plan) => `
@@ -1346,7 +1476,8 @@ async function renderMember() {
         <strong>${esc(dashboard.subscription?.plan_name || localeText("لا يوجد اشتراك", language))}</strong>
         <small>${localeText("الانتهاء:", language)} ${formatDate(dashboard.subscription?.end_date)} · ${sessionSummary(dashboard.subscription)}</small>
         <span class="badge ${dashboard.subscription?.active ? "" : "off"}">${dashboard.subscription?.active ? localeText("نشط", language) : localeText("منتهي", language)}</span></article>
-      <button id="scan-qr" class="button scan-hero-button" type="button"><span class="scan-icon">▦</span>${localeText("مسح رمز الاستقبال", language)}</button>
+      ${hasFeature("qr_attendance") ? `<button id="scan-qr" class="button scan-hero-button" type="button"><span class="scan-icon">▦</span>${localeText("مسح رمز الاستقبال", language)}</button>` :
+        featureLock("qr_attendance")}
       <div id="member-checkin-result" class="hero-checkin-result" aria-live="polite"></div>
     </section>
     <div class="span-12 workspace member-workspace" data-tab-root="member">
@@ -1366,7 +1497,7 @@ async function renderMember() {
         ${card("خطة التغذية", nutritionContent, "span-12")}
       </section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="member-store" hidden>
-        ${card("متجر النادي", storeContent, "span-12")}
+        ${hasFeature("store_pos") ? card("متجر النادي", storeContent, "span-12") : featureLock("store_pos")}
       </section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="member-debts" hidden>
         ${card("الديون ومواعيد السداد", debtContent, "span-8")}
@@ -1374,13 +1505,14 @@ async function renderMember() {
           <p>${localeText("يُستخدم الرصيد عند تجديد الاشتراك أو طلب منتجات المتجر وفق إعدادات النادي.", language)}</p>`, "span-4")}
       </section>
       <section class="workspace-panel" role="tabpanel" data-tab-panel="member-support" hidden>
-        ${card("سجل الحضور", `<div class="attendance-list">${attendanceContent}</div>`, "span-6")}
-        ${card("إرسال شكوى", `<form id="complaint-form"><label class="field">${localeText("تفاصيل الشكوى", language)}<textarea name="message" required></textarea></label>
+        ${hasFeature("qr_attendance") ? card("سجل الحضور", `<div class="attendance-list">${attendanceContent}</div>`, "span-6") :
+          featureLock("qr_attendance")}
+        ${hasFeature("complaints") ? card("إرسال شكوى", `<form id="complaint-form"><label class="field">${localeText("تفاصيل الشكوى", language)}<textarea name="message" required></textarea></label>
           <button class="button">${ar.save}</button></form>
           <div class="complaint-list">${complaints.complaints.map((complaint) => `<article class="complaint">
             <strong>${ar.complaintStatuses[complaint.status] || localeText("مفتوحة", language)}</strong>
             <p>${esc(complaint.message)}</p>${complaint.response ? `<p>${esc(complaint.response)}</p>` : ""}</article>`).join("") ||
-            `<div class="empty">${localeText("لا توجد شكاوى", language)}</div>`}</div>`, "span-6")}
+            `<div class="empty">${localeText("لا توجد شكاوى", language)}</div>`}</div>`, "span-6") : featureLock("complaints")}
       </section>
     </div>
     <div id="rest-timer" class="rest-timer-bar hidden" role="timer" aria-live="polite"></div>
@@ -1395,26 +1527,34 @@ async function renderMember() {
 }
 
 async function renderAdmin() {
-  const result = await api("/api/admin/gyms");
+  const [result, platformPlanResult, settings] = await Promise.all([
+    api("/api/admin/gyms"), api("/api/admin/platform-plans"), api("/api/admin/settings")
+  ]);
   const gyms = result.gyms;
+  const platformPlans = platformPlanResult.plans;
   const gymTable = table(gyms, ["الجيم", "الخطة", "الأعضاء / الحد", "التجديد", "الحالة", "الإجراء"],
     (gym) => {
-      const quotaPercent = gym.max_members ? Math.min(1, gym.member_count / gym.max_members) : 1;
+      const quotaLimit = gym.platform_plan_id ? gym.max_active_members ?? 0 : gym.max_members;
+      const quotaPercent = quotaLimit ? Math.min(1, gym.active_member_count / quotaLimit) : 1;
       const atRisk = quotaPercent >= 0.9 || gym.renewal_days <= 30;
       return `<tr class="${atRisk ? "at-risk" : ""}" data-gym-row="${esc(`${gym.name} ${gym.status} ${gym.billing_cycle}`.toLocaleLowerCase())}">
       <td><strong>${esc(gym.name)}</strong><small class="table-subtitle">${esc(gym.id)}</small></td>
-      <td><span class="badge">${localeText(gym.billing_cycle, language)}</span><small class="table-subtitle">${money(gym.subscription_price)} / ${localeText(gym.billing_cycle, language)}</small></td>
-      <td><div class="quota-label"><strong>${number(gym.member_count)} / ${number(gym.max_members)}</strong><span>${Math.round(quotaPercent * 100)}%</span></div>
+      <td><span class="badge">${esc(gym.platform_plan_name || localeText(gym.billing_cycle, language))}</span><small class="table-subtitle">${money(gym.subscription_price)} / ${localeText(gym.billing_cycle, language)}</small></td>
+      <td><div class="quota-label"><strong>${number(gym.active_member_count)} / ${quotaLimit || "—"}</strong><span>${Math.round(quotaPercent * 100)}%</span></div>
         <div class="quota-track"><i class="${quotaPercent >= 0.9 ? "warning" : ""}" style="width:${Math.round(quotaPercent * 100)}%"></i></div></td>
       <td>${formatDate(gym.renewal_date)}${gym.renewal_days <= 30 ? `<small class="table-subtitle badge off">${localeText("قرب موعد التجديد", language)} · ${number(Math.max(gym.renewal_days, 0))} ${localeText("يوم", language)}</small>` : ""}</td>
-      <td><span class="badge ${gym.status === "active" ? "" : "off"}">${localeText(gym.status === "active" ? "نشط" : "موقوف", language)}</span></td>
+      <td><span class="badge ${gym.status === "active" ? "" : "off"}">${localeText(gym.status === "active" ? "نشط" : "موقوف", language)}</span>
+        ${gym.signup_order_status ? `<small class="table-subtitle">${localeText(gym.signup_order_status, language)}</small>` : ""}</td>
       <td><div class="actions"><button class="button small secondary" data-gym-edit="${esc(gym.id)}"
         data-name="${esc(gym.name)}" data-cycle="${esc(gym.billing_cycle)}" data-start="${esc(gym.subscription_start)}"
-        data-renewal="${esc(gym.renewal_date)}" data-price="${gym.subscription_price}" data-quota="${gym.max_members}">تعديل الاشتراك</button>
+        data-renewal="${esc(gym.renewal_date)}" data-price="${gym.subscription_price}" data-quota="${gym.max_members}"
+        data-platform-plan="${esc(gym.platform_plan_id || "")}">تعديل الاشتراك</button>
       <button class="button small ${gym.status === "active" ? "danger" : ""}" data-gym-status="${esc(gym.id)}" data-status="${gym.status === "active" ? "suspended" : "active"}">${localeText(gym.status === "active" ? "إيقاف" : "تفعيل", language)}</button></div></td></tr>`;
     });
-  const riskGyms = gyms.filter((gym) => gym.renewal_days <= 30 ||
-    (gym.max_members === 0 || gym.member_count / gym.max_members >= 0.9));
+  const riskGyms = gyms.filter((gym) => {
+    const limit = gym.platform_plan_id ? gym.max_active_members ?? 0 : gym.max_members;
+    return gym.renewal_days <= 30 || (!limit || gym.active_member_count / limit >= 0.9);
+  });
   const stats = dashboard.stats || {};
   return `
     <div class="span-12 workspace admin-workspace" data-tab-root="admin-workspace">
@@ -1422,6 +1562,7 @@ async function renderAdmin() {
         <button class="workspace-tab active" role="tab" aria-selected="true" data-tab="admin-overview">نظرة عامة</button>
         <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-gyms">الجيمات والحصص</button>
         <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-create">إنشاء جيم</button>
+        <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-plans">خطط المنصة</button>
       </nav>
       <section class="workspace-panel active admin-panel" role="tabpanel" data-tab-panel="admin-overview">
         <div class="grid admin-kpis">
@@ -1432,10 +1573,11 @@ async function renderAdmin() {
           ${stat("إيراد الخطط الشهري المكافئ", money(stats.monthly_plan_revenue))}
         </div>
         ${card("تنبيهات تحتاج متابعة", table(riskGyms, ["الجيم", "السبب", "التجديد", "الاستخدام"], (gym) => {
-          const quotaPercent = gym.max_members ? Math.round(gym.member_count / gym.max_members * 100) : 100;
+          const limit = gym.platform_plan_id ? gym.max_active_members ?? 0 : gym.max_members;
+          const quotaPercent = limit ? Math.round(gym.active_member_count / limit * 100) : 100;
           const reason = gym.renewal_days <= 30 ? "تجديد قريب" : "اقتراب من حد الأعضاء";
           return `<tr><td>${esc(gym.name)}</td><td>${localeText(reason, language)}</td><td>${formatDate(gym.renewal_date)}</td>
-            <td>${number(gym.member_count)} / ${number(gym.max_members)} (${quotaPercent}%)</td></tr>`;
+            <td>${number(gym.active_member_count)} / ${limit || "—"} (${quotaPercent}%)</td></tr>`;
         }), "span-12")}
       </section>
       <section class="workspace-panel admin-panel" role="tabpanel" data-tab-panel="admin-gyms" hidden>
@@ -1448,6 +1590,9 @@ async function renderAdmin() {
             <fieldset><legend><span>01</span> بيانات الجيم</legend><div class="form-grid">
               <label class="field">${localeText("اسم الجيم", language)}<input name="name" required></label>
               <label class="field">${localeText("الحد الأقصى للمتدربين", language)}<input name="max_members" type="number" min="1" value="100" required></label>
+              <label class="field">${localeText("خطة المنصة", language)}<select name="platform_plan_id">
+                <option value="">${localeText("خطة مخصصة", language)}</option>${platformPlans.filter((plan) => plan.status === "active")
+                  .map((plan) => `<option value="${esc(plan.id)}">${esc(plan.name)} · ${money(plan.price)}</option>`).join("")}</select></label>
             </div></fieldset>
             <fieldset><legend><span>02</span> حساب المالك الأول</legend><div class="form-grid">
               <label class="field">${localeText("اسم صاحب الجيم", language)}<input name="owner_name" required></label>
@@ -1472,10 +1617,51 @@ async function renderAdmin() {
           <label class="field">${localeText("تاريخ التجديد / الانتهاء", language)}<input name="renewal_date" type="date" required></label>
           <label class="field">${localeText("سعر الاشتراك", language)}<input name="subscription_price" type="number" min="0" step="0.01" required></label>
           <label class="field">${localeText("الحد الأقصى للمتدربين", language)}<input name="max_members" type="number" min="1" required></label>
+          <label class="field">${localeText("خطة المنصة", language)}<select name="platform_plan_id">
+            <option value="">${localeText("خطة مخصصة", language)}</option>${platformPlans.map((plan) =>
+              `<option value="${esc(plan.id)}">${esc(plan.name)} · ${money(plan.price)}</option>`).join("")}</select></label>
           <div class="field full actions"><button class="button">${localeText("حفظ التعديلات", language)}</button>
             <button class="button secondary" type="button" data-close-dialog>${localeText("إلغاء", language)}</button></div>
         </form>
       </dialog>
+      <section class="workspace-panel admin-panel" role="tabpanel" data-tab-panel="admin-plans" hidden>
+        <div class="grid">
+          ${card("إعدادات التجربة والتواصل", `<form id="platform-settings-form" class="form-grid">
+            <label class="field">${localeText("مدة التجربة بالأيام", language)}<input type="number" name="trial_days" min="1" value="${settings.trial_days}" required></label>
+            <label class="template-save-toggle"><input type="checkbox" name="trial_unlocks_all" value="true"
+              ${settings.trial_unlocks_all ? "checked" : ""}>${localeText("التجربة تفتح جميع المزايا", language)}</label>
+            <label class="field">${localeText("رقم واتساب الافتراضي", language)}<input name="whatsapp_contact" value="${esc(settings.whatsapp_contact)}" required></label>
+            <label class="field">${localeText("رابط ماسنجر الاحتياطي", language)}<input type="url" name="messenger_fallback_url"
+              value="${esc(settings.messenger_fallback_url)}"></label>
+            <button class="button">${localeText("حفظ الإعدادات", language)}</button></form>`, "span-6")}
+          ${card("إضافة / تعديل خطة المنصة", `<form id="platform-plan-form" class="form-grid">
+            <input type="hidden" name="id">
+            <label class="field">${localeText("اسم الخطة", language)}<input name="name" required></label>
+            <label class="field">${localeText("السعر", language)}<input type="number" name="price" min="0" step="0.01" value="0" required></label>
+            <label class="field">${localeText("دورة الفوترة", language)}<select name="billing_cycle">
+              <option value="monthly">${localeText("شهري", language)}</option><option value="annual">${localeText("سنوي", language)}</option></select></label>
+            <label class="field">${localeText("المدة بالأيام", language)}<input type="number" name="duration_days" min="1" value="30" required></label>
+            <label class="field">${localeText("حد الأعضاء النشطين (0 بلا حسابات أعضاء)", language)}
+              <input type="number" name="max_active_members" min="0" value="0"></label>
+            <label class="template-save-toggle"><input type="checkbox" name="is_trial" value="true">${localeText("خطة تجريبية / مجانية", language)}</label>
+            <fieldset class="feature-checks"><legend>${localeText("مزايا الخطة", language)}</legend>
+              ${Object.entries(featureLabels).map(([key, label]) => `<label class="template-save-toggle">
+                <input type="checkbox" name="feature_${key}" value="true">${localeText(label, language)}</label>`).join("")}</fieldset>
+            <button class="button">${localeText("حفظ الخطة", language)}</button>
+            <button type="button" class="button secondary" data-platform-plan-reset>${localeText("إلغاء التعديل", language)}</button>
+          </form>`, "span-6")}
+          ${card("خطط المنصة", table(platformPlans, ["الخطة", "السعر", "المدة", "حد الأعضاء", "المزايا", "الحالة", "الإجراء"],
+            (plan) => `<tr><td>${esc(plan.name)}${plan.is_trial ? ` · ${localeText("تجربة مجانية", language)}` : ""}</td>
+              <td>${money(plan.price)} / ${localeText(plan.billing_cycle, language)}</td>
+              <td>${number(plan.duration_days)} ${localeText("يوم", language)}</td>
+              <td>${plan.max_active_members ?? "—"}</td>
+              <td>${Object.entries(plan.features).filter(([, enabled]) => enabled)
+                .map(([key]) => localeText(featureLabels[key] || key, language)).join("، ") || "—"}</td>
+              <td>${localeText(plan.status, language)}</td>
+              <td><button class="button small secondary" data-platform-plan-edit="${esc(plan.id)}"
+                data-plan="${esc(JSON.stringify(plan))}">${localeText("تعديل", language)}</button></td></tr>`), "span-12")}
+        </div>
+      </section>
     </div>`;
 }
 
@@ -1510,12 +1696,24 @@ async function renderDashboard() {
   for (const objectUrl of paymentReceiptObjectUrls) URL.revokeObjectURL(objectUrl);
   paymentReceiptObjectUrls.length = 0;
   dashboard = await api("/api/dashboard");
+  currentRenewal = dashboard.renewal || currentRenewal;
+  currentCapabilities = dashboard.capabilities || currentCapabilities;
   let page = "";
-  if (currentUser.role === "super_admin") page = await renderAdmin();
-  else if (currentUser.role === "owner") page = await renderOwner();
-  else if (currentUser.role === "receptionist") page = await renderReception();
-  else if (currentUser.role === "trainer") page = await renderTrainer();
-  else page = await renderMember();
+  try {
+    if (currentUser.role === "super_admin") page = await renderAdmin();
+    else if (currentUser.role === "owner") page = await renderOwner();
+    else if (currentUser.role === "receptionist") page = await renderReception();
+    else if (currentUser.role === "trainer") page = await renderTrainer();
+    else page = await renderMember();
+  } catch (error) {
+    if (error.status !== 403 || error.data?.code !== "PLAN_UPGRADE_REQUIRED") throw error;
+    page = `<div class="span-12 notice plan-upgrade-notice" role="status">
+      <strong>${localeText("الميزة غير متاحة في خطتك", language)}</strong>
+      <p>${localeText("تواصل مع wep solution لترقية خطتك وفتح هذه الميزة.", language)}</p>
+      <a class="button" href="${esc(currentRenewal?.whatsapp_url || "https://wa.me/201042475134")}" target="_blank" rel="noopener noreferrer">
+        ${localeText("تواصل عبر واتساب", language)}</a></div>`;
+  }
+  const renewalNotice = currentUser.role === "super_admin" ? "" : renewalBannerMarkup(currentRenewal);
 
   app.innerHTML = `<div class="layout"><header class="topbar">
     <div class="brand"><div class="brand-mark">ج</div><span>${ar.title}</span></div>
@@ -1523,7 +1721,7 @@ async function renderDashboard() {
       <button id="logout" class="button secondary small">${ar.logout}</button></div></header>
     <main class="content"><div class="heading"><div><h1><span>مرحبًا</span><span>${language === "ar" ? "، " : ", "}</span>${esc(currentUser.name)}</h1>
       <p class="muted">لوحة متابعة وإدارة النادي</p></div></div>
-      <div class="grid">${["member", "owner", "super_admin"].includes(currentUser.role) ? "" : dashboardStats()}${page}</div></main></div>`;
+      ${renewalNotice}<div class="grid">${["member", "owner", "super_admin"].includes(currentUser.role) ? "" : dashboardStats()}${page}</div></main></div>`;
   if (["owner", "receptionist"].includes(currentUser.role)) {
     app.insertAdjacentHTML("beforeend", `<dialog class="app-dialog credentials-dialog" id="member-credentials-dialog">
       <button type="button" class="dialog-close" data-close-dialog aria-label="${localeText("إغلاق", language)}">×</button>
@@ -1551,6 +1749,14 @@ async function renderDashboard() {
   bindLanguageButton();
   bindThemeButton();
   bindForms();
+  if (currentRenewal?.expired) {
+    const content = document.querySelector(".content");
+    content?.querySelectorAll("form input, form select, form textarea, form button, button:not([data-tab])")
+      .forEach((control) => {
+        control.disabled = true;
+        control.setAttribute("aria-disabled", "true");
+      });
+  }
   loadPaymentReceiptPreviews(app).catch((error) => toast(error.message, true));
   if (localStorage.getItem("gym_rest_timer_ends_at")) startRestTimer(0);
   if (pendingReceipt && document.querySelector("#receipt-dialog")) {
@@ -1569,6 +1775,27 @@ async function renderDashboard() {
   if (currentUser.role === "member") {
     pollTimer = setInterval(() => refreshOccupancy().catch((error) => console.error(error)), 15000);
   }
+}
+
+function renewalBannerMarkup(renewal) {
+  if (!renewal) return "";
+  if (renewal.expired) {
+    return `<aside class="notice error renewal-banner" role="alert">
+      <strong>${localeText("انتهى اشتراكك. حسابك في وضع القراءة فقط.", language)}</strong>
+      <p>${localeText("للتجديد تواصل مع wep solution عبر واتساب.", language)}</p>
+      <a class="button" href="https://wa.me/201042475134" target="_blank" rel="noopener noreferrer">
+        ${localeText("تجديد الاشتراك", language)}</a></aside>`;
+  }
+  if (renewal.days_remaining <= 7) {
+    return `<aside class="notice renewal-banner" role="status">
+      <strong>${localeText("تذكير بتجديد الاشتراك", language)}</strong>
+      <p>${localeText("متبقي على انتهاء اشتراكك", language)}:
+        <strong>${number(Math.max(renewal.days_remaining, 0))} ${localeText("يوم", language)}</strong>
+        · ${localeText("تاريخ الانتهاء", language)} ${formatDate(renewal.renewal_date)}</p>
+      <a class="button secondary" href="${esc(renewal.whatsapp_url || "https://wa.me/201042475134")}" target="_blank" rel="noopener noreferrer">
+        ${localeText("تواصل مع wep solution", language)}</a></aside>`;
+  }
+  return "";
 }
 
 function bindForms() {
@@ -2090,6 +2317,7 @@ function bindForms() {
     const data = Object.fromEntries(new FormData(event.currentTarget));
     data.subscription_price = Number(data.subscription_price);
     data.max_members = Number(data.max_members);
+    data.platform_plan_id = data.platform_plan_id || null;
     await submitForm(() => api("/api/admin/gyms", { method: "POST", body: data }));
   });
   document.querySelector("#gym-edit-form")?.addEventListener("submit", async (event) => {
@@ -2099,9 +2327,56 @@ function bindForms() {
     delete data.id;
     data.subscription_price = Number(data.subscription_price);
     data.max_members = Number(data.max_members);
+    data.platform_plan_id = data.platform_plan_id || null;
     await submitForm(() => api(`/api/admin/gyms/${encodeURIComponent(gymId)}`, {
       method: "PATCH", body: data
     }));
+  });
+  document.querySelector("#platform-settings-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const data = Object.fromEntries(formData);
+    data.trial_days = Number(data.trial_days);
+    data.trial_unlocks_all = formData.has("trial_unlocks_all");
+    data.messenger_fallback_url = data.messenger_fallback_url || "";
+    await submitForm(() => api("/api/admin/settings", { method: "PATCH", body: data }));
+  });
+  document.querySelector("#platform-plan-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    const data = Object.fromEntries(formData);
+    const planId = data.id;
+    delete data.id;
+    data.price = Number(data.price);
+    data.duration_days = Number(data.duration_days);
+    data.max_active_members = data.max_active_members === "" ? null : Number(data.max_active_members);
+    data.is_trial = formData.has("is_trial");
+    data.features = Object.fromEntries(Object.keys(featureLabels).map((key) =>
+      [key, formData.has(`feature_${key}`)]));
+    const path = planId ? `/api/admin/platform-plans/${encodeURIComponent(planId)}` :
+      "/api/admin/platform-plans";
+    await submitForm(() => api(path, { method: planId ? "PATCH" : "POST", body: data }));
+  });
+  document.querySelectorAll("[data-platform-plan-edit]").forEach((button) =>
+    button.addEventListener("click", () => {
+      const plan = JSON.parse(button.dataset.plan);
+      const form = document.querySelector("#platform-plan-form");
+      form.elements.namedItem("id").value = plan.id;
+      form.elements.namedItem("name").value = plan.name;
+      form.elements.namedItem("price").value = plan.price;
+      form.elements.namedItem("billing_cycle").value = plan.billing_cycle;
+      form.elements.namedItem("duration_days").value = plan.duration_days;
+      form.elements.namedItem("max_active_members").value = plan.max_active_members ?? "";
+      form.elements.namedItem("is_trial").checked = Boolean(plan.is_trial);
+      Object.keys(featureLabels).forEach((key) => {
+        form.elements.namedItem(`feature_${key}`).checked = plan.features[key] === true;
+      });
+      form.elements.namedItem("name").focus();
+    }));
+  document.querySelector("[data-platform-plan-reset]")?.addEventListener("click", () => {
+    document.querySelector("#platform-plan-form")?.reset();
+    document.querySelector("#platform-plan-form").elements.namedItem("id").value = "";
   });
   document.querySelector("#complaint-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -2253,7 +2528,8 @@ function bindForms() {
     for (const [key, value] of Object.entries({
       id: button.dataset.gymEdit, name: button.dataset.name, billing_cycle: button.dataset.cycle,
       subscription_start: button.dataset.start, renewal_date: button.dataset.renewal,
-      subscription_price: button.dataset.price, max_members: button.dataset.quota
+      subscription_price: button.dataset.price, max_members: button.dataset.quota,
+      platform_plan_id: button.dataset.platformPlan || ""
     })) form.elements.namedItem(key).value = value;
     dialog.showModal();
   }));
@@ -2446,6 +2722,10 @@ async function renewMember(memberId, memberName = "") {
 async function loadComplaints() {
   const target = document.querySelector("#complaints");
   if (!target) return;
+  if (!hasFeature("complaints")) {
+    target.innerHTML = featureLock("complaints");
+    return;
+  }
   const { complaints } = await api("/api/complaints");
   target.innerHTML = complaints.length ? complaints.map((c) => `
     <article class="complaint"><strong>${esc(c.member_name)} — ${esc(localeText(ar.complaintStatuses[c.status] || c.status, language))}</strong><p>${esc(c.message)}</p>
@@ -2466,7 +2746,10 @@ async function loadComplaints() {
 }
 
 async function refreshLiveData() {
-  const [stats, events] = await Promise.all([api("/api/dashboard"), api("/api/checkins/recent")]);
+  const [stats, events] = await Promise.all([
+    api("/api/dashboard"),
+    hasFeature("qr_attendance") ? api("/api/checkins/recent") : Promise.resolve(null)
+  ]);
   dashboard = stats;
   const occupancy = document.querySelector(".stat-value");
   if (occupancy) {
@@ -2475,7 +2758,7 @@ async function refreshLiveData() {
     if (index >= 0) statLabels[index].nextElementSibling.textContent = stats.occupancy;
   }
   const live = document.querySelector("#checkin-live");
-  if (live) {
+  if (live && events) {
     const fresh = events.attempts.filter((attempt) => !recentAttemptIds.has(attempt.id));
     for (const attempt of fresh) {
       recentAttemptIds.add(attempt.id);
@@ -2495,7 +2778,7 @@ async function refreshLiveData() {
       `<div class="empty">بانتظار عمليات المسح...</div>`;
     localize(live);
   }
-  await loadComplaints();
+  if (hasFeature("complaints")) await loadComplaints();
 }
 
 async function refreshOccupancy() {
@@ -3032,8 +3315,10 @@ async function checkPendingQr() {
 async function init() {
   if (!token()) return loginScreen();
   try {
-    const { user } = await api("/api/auth/me");
+    const { user, renewal, capabilities } = await api("/api/auth/me");
     currentUser = user;
+    currentRenewal = renewal || null;
+    currentCapabilities = capabilities || {};
     await renderDashboard();
     await checkPendingQr();
   } catch {

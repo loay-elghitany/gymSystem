@@ -333,6 +333,17 @@ html[data-theme="dark"] .low-stock-row { background: #3a3020; }
   .login-card { padding: 24px; }
 }
 
+.renewal-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 18px; margin: 0 0 20px; border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--border)); }
+.renewal-banner p { margin: 0; }
+.renewal-banner.error { border-color: #b42332; }
+.plan-lock { height: 100%; }
+.plan-upgrade-notice { grid-column: 1 / -1; }
+.feature-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; grid-column: 1 / -1; padding: 14px; border: 1px solid var(--border); border-radius: 12px; }
+.feature-checks legend { padding: 0 6px; font-weight: 700; }
+.feature-checks .template-save-toggle { margin: 0; }
+.plan-price { margin: 8px 0; color: var(--primary-dark); font-weight: 800; }
+html[data-theme="dark"] .renewal-banner.error { background: #45272d; }
+
   .landing-shell { min-height: 100vh; overflow: hidden; color: var(--text); background: radial-gradient(ellipse at 82% 10%, #52d3a612, transparent 34%), var(--page); }
   .landing-nav { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; justify-content: space-between; gap: 20px; min-height: 76px; padding: 12px clamp(18px, 6vw, 88px); border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--page) 88%, transparent); backdrop-filter: blur(16px); }
   .landing-brand { display: inline-flex; align-items: center; gap: 11px; color: var(--text); font-weight: 850; text-decoration: none; white-space: nowrap; }

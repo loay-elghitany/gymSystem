@@ -23,15 +23,16 @@ const paymentReceiptLimit = 512 * 1024;
 const paymentMethods = ['vodafone_cash', 'instapay', 'cash', 'other'];
 
 class HttpError extends Error {
-  constructor(status, message, retryAfter = null) {
+  constructor(status, message, retryAfter = null, metadata = {}) {
     super(message);
     this.status = status;
     this.retryAfter = retryAfter;
+    this.metadata = metadata;
   }
 }
 
-const fail = (status, message, retryAfter = null) => {
-  throw new HttpError(status, message, retryAfter);
+const fail = (status, message, retryAfter = null, metadata = {}) => {
+  throw new HttpError(status, message, retryAfter, metadata);
 };
 
 function id() {
@@ -400,10 +401,114 @@ function checkGymActive(db, gymId) {
   return gym;
 }
 
+const platformFeatureKeys = [
+  'staff_management', 'payroll_and_leaves', 'trainer_accounts', 'member_accounts',
+  'store_pos', 'suppliers', 'qr_attendance', 'financial_reports', 'complaints'
+];
+
+function platformSettings(db) {
+  return Object.fromEntries(db.prepare('SELECT key, value FROM platform_settings').all()
+    .map(({ key, value }) => [key, value]));
+}
+
+function gymCapabilities(db, gymId) {
+  const gym = db.prepare(`SELECT g.platform_plan_id, g.is_trial, g.trial_end, p.features
+    FROM gyms g LEFT JOIN platform_plans p ON p.id = g.platform_plan_id WHERE g.id = ?`)
+    .get(gymId);
+  if (!gym?.platform_plan_id) {
+    return Object.fromEntries(platformFeatureKeys.map((feature) => [feature, true]));
+  }
+  const features = JSON.parse(gym.features || '{}');
+  const settings = platformSettings(db);
+  const activeTrial = Boolean(gym.is_trial && gym.trial_end >= new Date().toISOString().slice(0, 10));
+  if (activeTrial && settings.trial_unlocks_all === 'true') {
+    return Object.fromEntries(platformFeatureKeys.map((feature) => [feature, true]));
+  }
+  return Object.fromEntries(platformFeatureKeys.map((feature) => [feature, features[feature] === true]));
+}
+
+function requireFeature(db, user, features) {
+  if (user.role === 'super_admin') return;
+  const capabilities = gymCapabilities(db, user.gym_id);
+  for (const feature of features) {
+    if (!capabilities[feature]) {
+      fail(403, 'هذه الميزة غير متاحة في خطتك؛ يرجى الترقية',
+        null, { code: 'PLAN_UPGRADE_REQUIRED', feature, upgrade_required: true });
+    }
+  }
+}
+
+function activeMemberCount(db, gymId) {
+  return db.prepare(`SELECT COUNT(DISTINCT m.id) AS count FROM members m
+    JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id AND u.status = 'active'
+    JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
+    WHERE m.gym_id = ? AND s.status = 'active' AND s.frozen_at IS NULL
+      AND s.start_date <= date('now') AND s.end_date >= date('now')
+      AND s.id = (SELECT latest.id FROM subscriptions latest
+        WHERE latest.gym_id = s.gym_id AND latest.member_id = s.member_id
+        ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)`)
+    .get(gymId).count;
+}
+
+function memberHasActiveSubscription(db, gymId, memberId) {
+  return db.prepare(`SELECT 1 FROM subscriptions s
+    WHERE s.gym_id = ? AND s.member_id = ? AND s.status = 'active' AND s.frozen_at IS NULL
+      AND s.start_date <= date('now') AND s.end_date >= date('now')
+      AND s.id = (SELECT latest.id FROM subscriptions latest
+        WHERE latest.gym_id = s.gym_id AND latest.member_id = s.member_id
+        ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)`)
+    .get(gymId, memberId);
+}
+
+function requiredFeaturesForPath(pathname) {
+  const groups = [
+    [/^\/api\/members(?:\/|$)|^\/api\/plans(?:\/|$)|^\/api\/checkins|^\/api\/check-in$|^\/api\/reception\/manual-check-in$|^\/api\/payment-requests|^\/api\/debts|^\/api\/renewals|^\/api\/referrals|^\/api\/reminders/, ['member_accounts']],
+    [/^\/api\/users(?:\/|$)/, ['staff_management']],
+    [/^\/api\/staff\/attendance/, ['staff_management']],
+    [/^\/api\/(?:leaves|payroll)(?:\/|$)/, ['staff_management', 'payroll_and_leaves']],
+    [/^\/api\/store(?:\/|$)/, ['store_pos']],
+    [/^\/api\/(?:suppliers|supplier-purchases|supplier-payments)(?:\/|$)/, ['suppliers']],
+    [/^\/api\/(?:reception\/qr|occupancy|checkins|check-in)/, ['qr_attendance']],
+    [/^\/api\/reports\/financial$|^\/api\/expenses(?:\/|$)/, ['financial_reports']],
+    [/^\/api\/complaints(?:\/|$)/, ['complaints']],
+    [/^\/api\/(?:exercises|exercise-catalog|workout-templates|foods|nutrition)(?:\/|$)/, ['trainer_accounts']]
+  ];
+  return groups.flatMap(([pattern, features]) => pattern.test(pathname) ? features : []);
+}
+
+function tenantRenewal(db, gymId) {
+  const gym = db.prepare(`SELECT g.renewal_date, g.is_trial, g.trial_end, p.name AS plan_name
+    FROM gyms g LEFT JOIN platform_plans p ON p.id = g.platform_plan_id WHERE g.id = ?`)
+    .get(gymId);
+  const today = new Date().toISOString().slice(0, 10);
+  const daysRemaining = Math.ceil((Date.parse(`${gym.renewal_date}T00:00:00Z`) -
+    Date.parse(`${today}T00:00:00Z`)) / 86400000);
+  const contact = (platformSettings(db).whatsapp_contact || '01042475134').replace(/\D/g, '');
+  const whatsappNumber = contact.startsWith('0') ? `20${contact.slice(1)}` : contact;
+  return {
+    renewal_date: gym.renewal_date,
+    days_remaining: daysRemaining,
+    expired: gym.renewal_date < today,
+    is_trial: Boolean(gym.is_trial),
+    trial_end: gym.trial_end,
+    plan_name: gym.plan_name,
+    whatsapp_url: `https://wa.me/${whatsappNumber}`
+  };
+}
+
 function ensureMemberQuota(db, gymId) {
-  const gym = db.prepare('SELECT max_members FROM gyms WHERE id = ?').get(gymId);
-  const count = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ?').get(gymId).count;
-  if (count >= gym.max_members) fail(409, 'تم الوصول إلى الحد الأقصى للمتدربين؛ يرجى ترقية الاشتراك');
+  const gym = db.prepare(`SELECT g.max_members, g.platform_plan_id, p.max_active_members, p.features
+    FROM gyms g LEFT JOIN platform_plans p ON p.id = g.platform_plan_id WHERE g.id = ?`)
+    .get(gymId);
+  const planFeatures = gym.platform_plan_id ? JSON.parse(gym.features || '{}') : null;
+  const limit = !gym.platform_plan_id ? gym.max_members :
+    gym.max_active_members === null && planFeatures.member_accounts ? null : gym.max_active_members ?? 0;
+  const count = activeMemberCount(db, gymId);
+  if (limit === 0 || (limit !== null && count >= limit)) {
+    fail(409, 'تم الوصول إلى الحد الأقصى للأعضاء النشطين؛ يرجى ترقية الخطة',
+      null, { code: 'ACTIVE_MEMBER_QUOTA_EXCEEDED', feature: 'member_accounts',
+        upgrade_required: true, max_active_members: limit, active_members: count });
+  }
 }
 
 function recordCheckIn(db, gymId, member, memberName) {
@@ -604,6 +709,7 @@ export function createApp(options = {}) {
   const rateLimits = {
     loginIp: { limit: 20, windowMs: 15 * 60_000 },
     loginAccount: { limit: 8, windowMs: 15 * 60_000 },
+    signupIp: { limit: 10, windowMs: 60 * 60_000 },
     attendanceIp: { limit: 60, windowMs: 5 * 60_000 },
     attendanceAccount: { limit: 30, windowMs: 5 * 60_000 },
     receiptIp: { limit: 15, windowMs: 15 * 60_000 },
@@ -783,6 +889,7 @@ export function createApp(options = {}) {
 
   function rateLimitRule(method, pathname) {
     if (method !== 'POST') return null;
+    if (pathname === '/api/public/register') return { ip: 'signupIp' };
     if (pathname === '/api/auth/login') {
       return { ip: 'loginIp', account: 'loginAccount', accountKind: 'username' };
     }
@@ -865,7 +972,14 @@ export function createApp(options = {}) {
       if (!user || !verifyPassword(password, user.password_hash)) fail(401, 'اسم المستخدم أو كلمة المرور غير صحيحة');
       if (user.status !== 'active') fail(403, 'تم إيقاف هذا الحساب؛ يرجى التواصل مع إدارة الجيم');
       if (user.role !== 'super_admin') checkGymActive(db, user.gym_id);
-      return sendJson(response, 200, { token: createToken(user, secret), user: userView(user) });
+      return sendJson(response, 200, {
+        token: createToken(user, secret),
+        user: userView(user),
+        ...(user.role === 'super_admin' ? {} : {
+          renewal: tenantRenewal(db, user.gym_id),
+          capabilities: gymCapabilities(db, user.gym_id)
+        })
+      });
     }
 
     if (method === 'GET' && pathname === '/api/health') {
@@ -879,20 +993,234 @@ export function createApp(options = {}) {
       }
     }
 
+    if (method === 'GET' && pathname === '/api/public/plans') {
+      const settings = platformSettings(db);
+      const plans = db.prepare(`SELECT id, name, price, billing_cycle, duration_days,
+          max_active_members, is_trial, features
+        FROM platform_plans WHERE status = 'active' ORDER BY is_trial DESC, price, name`)
+        .all().map((plan) => ({ ...plan, features: JSON.parse(plan.features) }));
+      return sendJson(response, 200, {
+        plans,
+        settings: {
+          trial_days: Number(settings.trial_days),
+          trial_unlocks_all: settings.trial_unlocks_all === 'true',
+          whatsapp_contact: settings.whatsapp_contact,
+          messenger_fallback_url: settings.messenger_fallback_url
+        }
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/public/register') {
+      const gymName = requiredText(body.gym_name, 'اسم الجيم');
+      const ownerName = requiredText(body.owner_name || gymName, 'اسم صاحب الجيم');
+      const { username, password } = validateCredentials(body);
+      if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
+      const plan = db.prepare(`SELECT * FROM platform_plans WHERE id = ? AND status = 'active'`)
+        .get(body.platform_plan_id);
+      if (!plan) fail(400, 'اختر خطة متاحة');
+      if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+        fail(409, 'اسم المستخدم مستخدم بالفعل');
+      }
+      const settings = platformSettings(db);
+      const today = new Date().toISOString().slice(0, 10);
+      const trial = plan.is_trial === 1;
+      const duration = trial ? positiveInteger(settings.trial_days, 'مدة التجربة') : plan.duration_days;
+      const renewal = addDays(today, duration);
+      const gymId = id();
+      const ownerId = id();
+      const contact = (settings.whatsapp_contact || '01042475134').replace(/\D/g, '');
+      const whatsappNumber = contact.startsWith('0') ? `20${contact.slice(1)}` : contact;
+      const message = body.language === 'en'
+        ? `Hello, I registered ${gymName} for ${plan.name}. Username: ${username}. Password: ${password}. Please activate my account.`
+        : `مرحبًا، سجلت ${gymName} على خطة ${plan.name}. اسم المستخدم: ${username}. كلمة المرور: ${password}. يرجى تفعيل حسابي.`;
+      const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(message)}`;
+      const messengerUrl = settings.messenger_fallback_url || null;
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle,
+          subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(gymId, gymName, trial ? 'active' : 'suspended', today,
+            plan.billing_cycle, plan.price, renewal, plan.max_active_members ?? 0,
+            randomBytes(32).toString('base64url'), plan.id, trial ? 1 : 0, trial ? renewal : null);
+        db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
+          VALUES (?, ?, ?, ?, ?, 'owner')`)
+          .run(ownerId, gymId, username, hashPassword(password), ownerName);
+        if (!trial) {
+          db.prepare(`INSERT INTO signup_orders (id, gym_id, platform_plan_id, owner_username)
+            VALUES (?, ?, ?, ?)`).run(id(), gymId, plan.id, username);
+        }
+        seedTenantCatalog(db, gymId);
+      });
+      if (trial) {
+        const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(ownerId);
+        return sendJson(response, 201, {
+          trial: true,
+          token: createToken(owner, secret),
+          user: userView(owner),
+          capabilities: gymCapabilities(db, gymId),
+          renewal: tenantRenewal(db, gymId)
+        });
+      }
+      return sendJson(response, 201, {
+        trial: false,
+        order_status: 'pending',
+        whatsapp_url: whatsappUrl,
+        messenger_url: messengerUrl,
+        gym_name: gymName,
+        username,
+        plan_name: plan.name
+      });
+    }
+
     const user = authorizedUser(request);
+    if (user.role !== 'super_admin' && method !== 'GET' && method !== 'HEAD' &&
+        method !== 'OPTIONS' && pathname !== '/api/auth/logout') {
+      const renewal = tenantRenewal(db, user.gym_id);
+      if (renewal.expired) {
+        fail(403, 'انتهى اشتراك الجيم. للتجديد تواصل مع wep solution عبر واتساب.',
+          null, { code: 'SUBSCRIPTION_EXPIRED', renewal, whatsapp_url: 'https://wa.me/201042475134' });
+      }
+    }
+    if (user.role !== 'super_admin') {
+      const features = requiredFeaturesForPath(pathname);
+      if (user.role === 'member' && features.includes('trainer_accounts')) {
+        features.splice(features.indexOf('trainer_accounts'), 1, 'member_accounts');
+      }
+      requireFeature(db, user, [...new Set(features)]);
+    }
     if (rateLimit?.accountKind === 'user') {
       applyRateLimit(rateLimit.account, user.id);
     }
     if (method === 'GET' && pathname === '/api/auth/me') {
-      return sendJson(response, 200, { user: userView(user) });
+      return sendJson(response, 200, {
+        user: userView(user),
+        ...(user.role === 'super_admin' ? {} : {
+          renewal: tenantRenewal(db, user.gym_id),
+          capabilities: gymCapabilities(db, user.gym_id)
+        })
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/admin/platform-plans') {
+      requireRole(user, ['super_admin']);
+      const plans = db.prepare('SELECT * FROM platform_plans ORDER BY created_at, name').all()
+        .map((plan) => ({ ...plan, features: JSON.parse(plan.features) }));
+      return sendJson(response, 200, { plans });
+    }
+    if (method === 'POST' && pathname === '/api/admin/platform-plans') {
+      requireRole(user, ['super_admin']);
+      const name = requiredText(body.name, 'اسم الخطة');
+      const billingCycle = body.billing_cycle || 'monthly';
+      if (!['monthly', 'annual'].includes(billingCycle)) fail(400, 'دورة الفوترة غير صحيحة');
+      const duration = positiveInteger(body.duration_days, 'مدة الخطة');
+      const price = positiveNumber(body.price ?? 0, 'سعر الخطة', true);
+      const quota = body.max_active_members === '' || body.max_active_members === null ||
+        body.max_active_members === undefined ? null :
+        nonnegativeInteger(body.max_active_members, 'حد الأعضاء النشطين');
+      const features = body.features || {};
+      if (typeof features !== 'object' || Array.isArray(features) ||
+          platformFeatureKeys.some((key) => features[key] !== undefined && typeof features[key] !== 'boolean')) {
+        fail(400, 'إعدادات مزايا الخطة غير صحيحة');
+      }
+      const planId = id();
+      db.prepare(`INSERT INTO platform_plans
+        (id, name, price, billing_cycle, duration_days, max_active_members, is_trial, features)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(planId, name, price, billingCycle, duration, quota, body.is_trial ? 1 : 0,
+          JSON.stringify(Object.fromEntries(platformFeatureKeys.map((key) => [key, features[key] === true]))));
+      const plan = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
+      return sendJson(response, 201, { plan: { ...plan, features: JSON.parse(plan.features) } });
+    }
+    const platformPlanEdit = pathname.match(/^\/api\/admin\/platform-plans\/([^/]+)$/);
+    if (method === 'PATCH' && platformPlanEdit) {
+      requireRole(user, ['super_admin']);
+      const planId = decodeURIComponent(platformPlanEdit[1]);
+      const plan = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
+      if (!plan) fail(404, 'خطة المنصة غير موجودة');
+      const features = body.features === undefined ? JSON.parse(plan.features) : body.features;
+      if (!features || typeof features !== 'object' || Array.isArray(features) ||
+          platformFeatureKeys.some((key) => features[key] !== undefined && typeof features[key] !== 'boolean')) {
+        fail(400, 'إعدادات مزايا الخطة غير صحيحة');
+      }
+      const name = body.name === undefined ? plan.name : requiredText(body.name, 'اسم الخطة');
+      const price = body.price === undefined ? plan.price : positiveNumber(body.price, 'سعر الخطة', true);
+      const cycle = body.billing_cycle ?? plan.billing_cycle;
+      const duration = body.duration_days === undefined ? plan.duration_days :
+        positiveInteger(body.duration_days, 'مدة الخطة');
+      const quota = body.max_active_members === undefined ? plan.max_active_members :
+        body.max_active_members === null || body.max_active_members === '' ? null :
+          nonnegativeInteger(body.max_active_members, 'حد الأعضاء النشطين');
+      const isTrial = body.is_trial === undefined ? plan.is_trial : body.is_trial ? 1 : 0;
+      const status = body.status ?? plan.status;
+      if (!['monthly', 'annual'].includes(cycle) || !['active', 'inactive'].includes(status)) {
+        fail(400, 'دورة الفوترة أو حالة الخطة غير صحيحة');
+      }
+      db.prepare(`UPDATE platform_plans SET name = ?, price = ?, billing_cycle = ?, duration_days = ?,
+        max_active_members = ?, is_trial = ?, features = ?, status = ? WHERE id = ?`)
+        .run(name, price, cycle, duration, quota, isTrial,
+          JSON.stringify(Object.fromEntries(platformFeatureKeys.map((key) => [key, features[key] === true]))),
+          status, planId);
+      const updated = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
+      return sendJson(response, 200, { plan: { ...updated, features: JSON.parse(updated.features) } });
+    }
+    if (pathname === '/api/admin/settings' && method === 'GET') {
+      requireRole(user, ['super_admin']);
+      const settings = platformSettings(db);
+      return sendJson(response, 200, {
+        trial_days: Number(settings.trial_days),
+        trial_unlocks_all: settings.trial_unlocks_all === 'true',
+        whatsapp_contact: settings.whatsapp_contact,
+        messenger_fallback_url: settings.messenger_fallback_url
+      });
+    }
+    if (pathname === '/api/admin/settings' && method === 'PATCH') {
+      requireRole(user, ['super_admin']);
+      const settings = platformSettings(db);
+      const next = {
+        trial_days: body.trial_days === undefined ? settings.trial_days :
+          String(positiveInteger(body.trial_days, 'مدة التجربة')),
+        trial_unlocks_all: body.trial_unlocks_all === undefined ? settings.trial_unlocks_all :
+          typeof body.trial_unlocks_all === 'boolean' ? String(body.trial_unlocks_all) :
+            fail(400, 'إعداد فتح مزايا التجربة غير صحيح'),
+        whatsapp_contact: body.whatsapp_contact === undefined ? settings.whatsapp_contact :
+          requiredText(body.whatsapp_contact, 'رقم واتساب', 40),
+        messenger_fallback_url: body.messenger_fallback_url === undefined ?
+          settings.messenger_fallback_url : body.messenger_fallback_url
+      };
+      if (!/^[+()\d\s.-]+$/.test(next.whatsapp_contact)) fail(400, 'رقم واتساب غير صحيح');
+      if (typeof next.messenger_fallback_url !== 'string') fail(400, 'رابط ماسنجر غير صحيح');
+      if (next.messenger_fallback_url) {
+        let fallback;
+        try { fallback = new URL(next.messenger_fallback_url); } catch { fail(400, 'رابط ماسنجر غير صحيح'); }
+        if (fallback.protocol !== 'https:') fail(400, 'يجب أن يستخدم رابط ماسنجر بروتوكول HTTPS');
+      }
+      const update = db.prepare(`INSERT INTO platform_settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
+      for (const [key, value] of Object.entries(next)) update.run(key, value);
+      return sendJson(response, 200, {
+        trial_days: Number(next.trial_days),
+        trial_unlocks_all: next.trial_unlocks_all === 'true',
+        whatsapp_contact: next.whatsapp_contact,
+        messenger_fallback_url: next.messenger_fallback_url
+      });
     }
 
     if (method === 'GET' && pathname === '/api/admin/gyms') {
       requireRole(user, ['super_admin']);
       const gyms = db.prepare(`
-        SELECT g.*, (SELECT COUNT(*) FROM members m WHERE m.gym_id = g.id) AS member_count,
+        SELECT g.*, p.name AS platform_plan_name, p.max_active_members,
+          (SELECT COUNT(DISTINCT m.id) FROM members m
+            JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id AND u.status = 'active'
+            JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
+            WHERE m.gym_id = g.id AND s.status = 'active' AND s.frozen_at IS NULL
+              AND s.start_date <= date('now') AND s.end_date >= date('now')
+              AND s.id = (SELECT latest.id FROM subscriptions latest
+                WHERE latest.gym_id = s.gym_id AND latest.member_id = s.member_id
+                ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)) AS active_member_count,
+              (SELECT so.status FROM signup_orders so WHERE so.gym_id = g.id
+                ORDER BY so.created_at DESC LIMIT 1) AS signup_order_status,
           CAST(julianday(g.renewal_date) - julianday(date('now')) AS INTEGER) AS renewal_days
-        FROM gyms g ORDER BY g.created_at DESC
+        FROM gyms g LEFT JOIN platform_plans p ON p.id = g.platform_plan_id ORDER BY g.created_at DESC
       `).all();
       return sendJson(response, 200, { gyms });
     }
@@ -903,23 +1231,32 @@ export function createApp(options = {}) {
       const ownerUsername = requiredText(body.owner_username, 'اسم مستخدم صاحب الجيم', 64);
       const ownerPassword = requiredText(body.owner_password, 'كلمة مرور صاحب الجيم', 200);
       if (ownerPassword.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
-      const cycle = body.billing_cycle || 'monthly';
+      const platformPlan = body.platform_plan_id ?
+        db.prepare("SELECT * FROM platform_plans WHERE id = ? AND status = 'active'").get(body.platform_plan_id) : null;
+      if (body.platform_plan_id && !platformPlan) fail(400, 'خطة المنصة غير متاحة');
+      const cycle = body.billing_cycle || platformPlan?.billing_cycle || 'monthly';
       if (!['monthly', 'annual'].includes(cycle)) fail(400, 'دورة الفوترة غير صحيحة');
       const today = new Date().toISOString().slice(0, 10);
       const start = body.subscription_start || today;
-      const renewal = body.renewal_date || addDays(start, cycle === 'annual' ? 365 : 30);
+      const trial = Boolean(platformPlan?.is_trial);
+      const duration = trial ? Number(platformSettings(db).trial_days) :
+        platformPlan?.duration_days || (cycle === 'annual' ? 365 : 30);
+      const renewal = body.renewal_date || addDays(start, duration);
       if (!validDate(start) || !validDate(renewal) || renewal < start) fail(400, 'تواريخ الاشتراك غير صحيحة');
-      const maxMembers = positiveInteger(body.max_members, 'حد المتدربين');
-      const price = positiveNumber(body.subscription_price ?? 0, 'سعر الاشتراك', true);
+      const maxMembers = platformPlan ? platformPlan.max_active_members ?? 0 :
+        positiveInteger(body.max_members, 'حد المتدربين');
+      const price = positiveNumber(body.subscription_price ?? platformPlan?.price ?? 0, 'سعر الاشتراك', true);
       const ownerId = id();
       if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(ownerUsername)) {
         fail(409, 'اسم المستخدم مستخدم بالفعل');
       }
       runTransaction(db, () => {
         db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle,
-          subscription_price, renewal_date, max_members, qr_token)
-          VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)`)
-          .run(gymId, gymName, start, cycle, price, renewal, maxMembers, randomBytes(32).toString('base64url'));
+          subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end)
+          VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(gymId, gymName, start, cycle, price, renewal, maxMembers,
+            randomBytes(32).toString('base64url'), platformPlan?.id || null, trial ? 1 : 0,
+            trial ? renewal : null);
         db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
           VALUES (?, ?, ?, ?, ?, 'owner')`)
           .run(ownerId, gymId, ownerUsername, hashPassword(ownerPassword),
@@ -936,24 +1273,33 @@ export function createApp(options = {}) {
       const gym = db.prepare('SELECT * FROM gyms WHERE id = ?').get(gymId);
       if (!gym) fail(404, 'الجيم غير موجود');
       const status = body.status ?? gym.status;
-      const cycle = body.billing_cycle ?? gym.billing_cycle;
       const start = body.subscription_start ?? gym.subscription_start;
       const renewal = body.renewal_date ?? gym.renewal_date;
-      const price = body.subscription_price ?? gym.subscription_price;
-      const quota = body.max_members ?? gym.max_members;
+      const nextPlanId = body.platform_plan_id === undefined ? gym.platform_plan_id : body.platform_plan_id;
+      const platformPlan = nextPlanId ?
+        db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(nextPlanId) : null;
+      if (nextPlanId && !platformPlan) fail(400, 'خطة المنصة غير موجودة');
+      const cycle = body.billing_cycle ?? platformPlan?.billing_cycle ?? gym.billing_cycle;
+      const price = body.subscription_price ?? platformPlan?.price ?? gym.subscription_price;
+      const quota = body.max_members ?? (body.platform_plan_id !== undefined && platformPlan ?
+        platformPlan.max_active_members ?? 0 : gym.max_members);
       if (!['active', 'suspended'].includes(status) || !['monthly', 'annual'].includes(cycle)) {
         fail(400, 'حالة الجيم أو دورة الفوترة غير صحيحة');
       }
       if (!validDate(start) || !validDate(renewal) || renewal < start) fail(400, 'تواريخ الاشتراك غير صحيحة');
-      const nextQuota = positiveInteger(quota, 'حد المتدربين');
-      const memberCount = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ?')
-        .get(gymId).count;
-      if (nextQuota < memberCount) fail(409, 'لا يمكن خفض الحد إلى أقل من عدد المتدربين الحالي');
+      const nextQuota = platformPlan && body.max_members === undefined ?
+        platformPlan.max_active_members ?? 0 : positiveInteger(quota, 'حد المتدربين');
       db.prepare(`UPDATE gyms SET name = ?, status = ?, subscription_start = ?, billing_cycle = ?,
-        subscription_price = ?, renewal_date = ?, max_members = ? WHERE id = ?`)
+        subscription_price = ?, renewal_date = ?, max_members = ?, platform_plan_id = ?,
+        is_trial = ?, trial_end = ? WHERE id = ?`)
         .run(body.name === undefined ? gym.name : requiredText(body.name, 'اسم الجيم'),
           status, start, cycle, positiveNumber(price, 'سعر الاشتراك', true),
-          renewal, nextQuota, gymId);
+          renewal, nextQuota, nextPlanId, platformPlan?.is_trial ? 1 : 0,
+          platformPlan?.is_trial ? renewal : null, gymId);
+      if (status === 'active') {
+        db.prepare(`UPDATE signup_orders SET status = 'activated'
+          WHERE gym_id = ? AND status = 'pending'`).run(gymId);
+      }
       return sendJson(response, 200, { gym: db.prepare('SELECT * FROM gyms WHERE id = ?').get(gymId) });
     }
 
@@ -1007,18 +1353,21 @@ export function createApp(options = {}) {
 
     if (method === 'GET' && pathname === '/api/users') {
       requireRole(user, ['owner']);
+      const trainerEnabled = gymCapabilities(db, user.gym_id).trainer_accounts;
       const users = db.prepare(`SELECT u.id, u.gym_id, u.username, u.name, u.phone, u.role, u.status, u.created_at,
           COALESCE(c.base_salary, 0) AS base_salary, COALESCE(c.commission_rate, 0) AS commission_rate,
           COALESCE(c.pay_cycle, 'monthly') AS pay_cycle, COALESCE(c.bonus_rules, '') AS bonus_rules
         FROM users u LEFT JOIN staff_compensation c ON c.gym_id = u.gym_id AND c.staff_id = u.id
-        WHERE u.gym_id = ? AND u.role IN ('owner', 'receptionist', 'trainer') ORDER BY u.created_at`)
-        .all(user.gym_id);
+        WHERE u.gym_id = ? AND u.role IN ('owner', 'receptionist', 'trainer')
+          AND (? = 1 OR u.role != 'trainer') ORDER BY u.created_at`)
+        .all(user.gym_id, trainerEnabled ? 1 : 0);
       return sendJson(response, 200, { users });
     }
     if (method === 'POST' && pathname === '/api/users') {
       requireRole(user, ['owner']);
       const role = body.role;
       if (!['receptionist', 'trainer'].includes(role)) fail(400, 'الدور الوظيفي غير صحيح');
+      if (role === 'trainer') requireFeature(db, user, ['trainer_accounts']);
       const { username, password } = validateCredentials(body);
       if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
       const phone = validPhone(body.phone);
@@ -1068,6 +1417,7 @@ export function createApp(options = {}) {
       const role = body.role === undefined ? staff.role : body.role;
       if (!['active', 'inactive'].includes(status)) fail(400, 'حالة الحساب غير صحيحة');
       if (!['receptionist', 'trainer'].includes(role)) fail(400, 'الدور الوظيفي غير صحيح');
+      if (role === 'trainer') requireFeature(db, user, ['trainer_accounts']);
       let passwordHash = staff.password_hash;
       if (body.password !== undefined) {
         const password = requiredText(body.password, 'كلمة المرور', 200);
@@ -1166,6 +1516,7 @@ export function createApp(options = {}) {
               requiredText(body.name, 'اسم المتدرب'), phone);
           const trainerId = body.assigned_trainer_id || null;
           if (trainerId) {
+            requireFeature(db, user, ['trainer_accounts']);
             const trainer = db.prepare(`SELECT id FROM users WHERE gym_id = ? AND id = ? AND role = 'trainer'`)
               .get(user.gym_id, trainerId);
             if (!trainer) fail(400, 'المدرب المحدد غير موجود في هذا الجيم');
@@ -1222,6 +1573,7 @@ export function createApp(options = {}) {
         fail(403, 'ليست لديك صلاحية لتغيير المدرب');
       }
       if (trainerId) {
+        requireFeature(db, user, ['trainer_accounts']);
         const trainer = db.prepare(`SELECT id FROM users
           WHERE gym_id = ? AND id = ? AND role = 'trainer'`).get(user.gym_id, trainerId);
         if (!trainer) fail(400, 'المدرب المحدد غير موجود في هذا الجيم');
@@ -1263,6 +1615,8 @@ export function createApp(options = {}) {
       if (!validDate(dueDate)) fail(400, 'تاريخ استحقاق الدين غير صحيح');
       const subId = id();
       runTransaction(db, () => {
+        const currentlyActive = memberHasActiveSubscription(db, user.gym_id, memberId);
+        if (!currentlyActive) ensureMemberQuota(db, user.gym_id);
         const sessionsPerWeek = body.total_sessions === undefined ? plan.sessions_per_week : null;
         db.prepare(`INSERT INTO subscriptions (id, gym_id, member_id, plan_id, start_date, end_date,
           total_sessions, remaining_sessions, sessions_per_week, kind)
@@ -1329,6 +1683,7 @@ export function createApp(options = {}) {
       if (!subscription?.frozen_at || !subscription.freeze_days) fail(409, 'الاشتراك غير مجمد');
       const extendedEndDate = addDays(subscription.end_date, subscription.freeze_days);
       runTransaction(db, () => {
+        ensureMemberQuota(db, user.gym_id);
         db.prepare(`UPDATE subscriptions SET end_date = ?, frozen_at = NULL, frozen_until = NULL,
           freeze_days = NULL, freeze_reason = '' WHERE gym_id = ? AND id = ?`)
           .run(extendedEndDate, user.gym_id, subscription.id);
@@ -1964,6 +2319,7 @@ export function createApp(options = {}) {
       return sendJson(response, 200, { products });
     }
     if (method === 'GET' && pathname === '/api/store/trainers') {
+      requireFeature(db, user, ['trainer_accounts']);
       requireRole(user, ['owner', 'receptionist']);
       const trainers = db.prepare(`SELECT id, name FROM users WHERE gym_id = ?
         AND role = 'trainer' AND status = 'active' ORDER BY name`).all(user.gym_id);
@@ -2861,9 +3217,7 @@ export function createApp(options = {}) {
         WHERE i.gym_id = ? AND substr(s.created_at, 1, 10) BETWEEN ? AND ?`)
         .get(user.gym_id, previousFrom, previousTo).total;
       const previousExpenses = previousPayroll + previousOperating + previousCogs;
-      const activeMembers = db.prepare(`SELECT COUNT(DISTINCT member_id) AS count FROM subscriptions
-        WHERE gym_id = ? AND status = 'active' AND start_date <= date('now') AND end_date >= date('now')`)
-        .get(user.gym_id).count;
+      const activeMembers = activeMemberCount(db, user.gym_id);
       const expiringMembers = db.prepare(`SELECT COUNT(DISTINCT member_id) AS count FROM subscriptions
         WHERE gym_id = ? AND status = 'active' AND end_date BETWEEN date('now') AND date('now', '+7 day')`)
         .get(user.gym_id).count;
@@ -2917,16 +3271,32 @@ export function createApp(options = {}) {
     if (method === 'GET' && pathname === '/api/dashboard') {
       if (user.role === 'super_admin') {
         const stats = db.prepare(`SELECT COUNT(*) AS gyms,
-          COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_gyms,
-          COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_gyms,
-          SUM(CASE WHEN renewal_date BETWEEN date('now') AND date('now', '+30 day') THEN 1 ELSE 0 END) AS expiring_gyms,
-          COALESCE(SUM(CASE WHEN max_members = 0 OR
-            CAST((SELECT COUNT(*) FROM members m WHERE m.gym_id = gyms.id) AS REAL) / max_members >= 0.9
+          COALESCE(SUM(CASE WHEN gyms.status = 'active' THEN 1 ELSE 0 END), 0) AS active_gyms,
+          COALESCE(SUM(CASE WHEN gyms.status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_gyms,
+          SUM(CASE WHEN gyms.renewal_date BETWEEN date('now') AND date('now', '+30 day') THEN 1 ELSE 0 END) AS expiring_gyms,
+          COALESCE(SUM(CASE WHEN COALESCE(platform_plans.max_active_members, gyms.max_members) = 0 OR
+            CAST((SELECT COUNT(DISTINCT m.id) FROM members m
+              JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id AND u.status = 'active'
+              JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
+              WHERE m.gym_id = gyms.id AND s.status = 'active' AND s.frozen_at IS NULL
+                AND s.start_date <= date('now') AND s.end_date >= date('now')
+                AND s.id = (SELECT latest.id FROM subscriptions latest
+                  WHERE latest.gym_id = s.gym_id AND latest.member_id = s.member_id
+                  ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)) AS REAL) /
+              CASE WHEN platform_plan_id IS NOT NULL THEN COALESCE(platform_plans.max_active_members, 0)
+                ELSE gyms.max_members END >= 0.9
             THEN 1 ELSE 0 END), 0) AS gyms_near_quota,
           COALESCE(SUM(subscription_price), 0) AS total_plan_revenue,
-          COALESCE(SUM(CASE WHEN billing_cycle = 'monthly' THEN subscription_price
+          COALESCE(SUM(CASE WHEN gyms.billing_cycle = 'monthly' THEN gyms.subscription_price
             ELSE subscription_price / 12 END), 0) AS monthly_plan_revenue,
-          (SELECT COUNT(*) FROM members) AS members FROM gyms`).get();
+          (SELECT COUNT(DISTINCT m.id) FROM members m
+            JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
+            WHERE s.status = 'active' AND s.frozen_at IS NULL
+              AND s.start_date <= date('now') AND s.end_date >= date('now')
+              AND s.id = (SELECT latest.id FROM subscriptions latest
+                WHERE latest.gym_id = s.gym_id AND latest.member_id = s.member_id
+                ORDER BY latest.end_date DESC, latest.created_at DESC LIMIT 1)) AS members
+          FROM gyms LEFT JOIN platform_plans ON platform_plans.id = gyms.platform_plan_id`).get();
         return sendJson(response, 200, { role: user.role, stats });
       }
       const occupancy = db.prepare(`SELECT COUNT(*) AS count FROM checkins
@@ -2936,21 +3306,24 @@ export function createApp(options = {}) {
         const member = memberForUser(db, user);
         const latest = subscriptionView(latestSubscription(db, user.gym_id, member.id));
         return sendJson(response, 200, { role: user.role, occupancy,
-          subscription: latest, member_id: member.id });
+          subscription: latest, member_id: member.id,
+          renewal: tenantRenewal(db, user.gym_id), capabilities: gymCapabilities(db, user.gym_id) });
       }
       if (user.role === 'trainer') {
         const assigned = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ? AND assigned_trainer_id = ?')
           .get(user.gym_id, user.id).count;
-        return sendJson(response, 200, { role: user.role, occupancy, assigned_members: assigned });
+        return sendJson(response, 200, { role: user.role, occupancy, assigned_members: assigned,
+          renewal: tenantRenewal(db, user.gym_id), capabilities: gymCapabilities(db, user.gym_id) });
       }
-      const memberCount = db.prepare('SELECT COUNT(*) AS count FROM members WHERE gym_id = ?').get(user.gym_id).count;
+      const memberCount = activeMemberCount(db, user.gym_id);
       const renewals = db.prepare(`SELECT COUNT(*) AS count FROM subscriptions
         WHERE gym_id = ? AND status = 'active' AND end_date BETWEEN date('now') AND date('now', '+7 day')`)
         .get(user.gym_id).count;
       const openComplaints = db.prepare(`SELECT COUNT(*) AS count FROM complaints
         WHERE gym_id = ? AND status != 'resolved'`).get(user.gym_id).count;
       return sendJson(response, 200, { role: user.role, occupancy, member_count: memberCount,
-        upcoming_renewals: renewals, open_complaints: openComplaints });
+        upcoming_renewals: renewals, open_complaints: openComplaints,
+        renewal: tenantRenewal(db, user.gym_id), capabilities: gymCapabilities(db, user.gym_id) });
     }
 
     fail(404, 'المسار المطلوب غير موجود');
@@ -3007,7 +3380,10 @@ export function createApp(options = {}) {
         'content-type': 'application/json; charset=utf-8',
         ...(error.retryAfter ? { 'retry-after': String(error.retryAfter) } : {})
       });
-      response.end(JSON.stringify({ error: status === 500 ? 'حدث خطأ غير متوقع' : error.message }));
+      response.end(JSON.stringify({
+        error: status === 500 ? 'حدث خطأ غير متوقع' : error.message,
+        ...(status === 500 ? {} : error.metadata || {})
+      }));
     }
   });
 

@@ -36,6 +36,15 @@ test('database migrations can be rerun without losing tenant store data', (t) =>
     .some((column) => column.name === 'receipt_data' && column.type === 'BLOB'));
   assert.ok(second.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
     .get('staff_attendance'));
+  assert.ok(['platform_plans', 'platform_settings', 'signup_orders'].every((name) =>
+    second.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name)));
+  assert.ok(['platform_plan_id', 'is_trial', 'trial_end'].every((name) =>
+    second.prepare('PRAGMA table_info(gyms)').all().some((column) => column.name === name)));
+  const starter = second.prepare('SELECT price, max_active_members, features FROM platform_plans WHERE id = ?')
+    .get('starter-staff');
+  assert.equal(starter.price, 500);
+  assert.equal(starter.max_active_members, 0);
+  assert.equal(JSON.parse(starter.features).member_accounts, false);
   assert.ok(second.prepare('PRAGMA foreign_key_list(store_sale_items)').all()
     .some((foreignKey) => foreignKey.table === 'store_products' && foreignKey.from === 'gym_id'));
   second.close();
@@ -1479,4 +1488,148 @@ test('store discounts lower net sales and trainer incentives use discounted tota
     .toISOString().slice(0, 10);
   const report = await app.request(`/api/reports/financial?from=${month}-01&to=${lastDay}`, { token: owner });
   assert.equal(report.data.revenue_breakdown.store_sales, 185);
+});
+
+test('platform plan feature flags block member and trainer APIs with upgrade metadata', async (t) => {
+  const app = await fixture(t);
+  const admin = await app.login('admin', 'Admin123!');
+  const created = await app.request('/api/admin/platform-plans', {
+    method: 'POST', token: admin, body: {
+      name: 'Staff only', price: 500, billing_cycle: 'monthly', duration_days: 30,
+      max_active_members: 0, features: {
+        staff_management: true, payroll_and_leaves: true, trainer_accounts: false,
+        member_accounts: false, store_pos: false, suppliers: false, qr_attendance: false,
+        financial_reports: false, complaints: false
+      }
+    }
+  });
+  assert.equal(created.status, 201);
+  app.db.prepare('UPDATE gyms SET platform_plan_id = ?, max_members = 0 WHERE id = ?')
+    .run(created.data.plan.id, 'demo-gym');
+  const owner = await app.login('owner', 'Owner123!');
+  const members = await app.request('/api/members', { token: owner });
+  assert.equal(members.status, 403);
+  assert.equal(members.data.code, 'PLAN_UPGRADE_REQUIRED');
+  assert.equal(members.data.feature, 'member_accounts');
+  const staff = await app.request('/api/users', { token: owner });
+  assert.equal(staff.status, 200);
+  const trainer = await app.request('/api/users', {
+    method: 'POST', token: owner, body: {
+      name: 'New trainer', username: 'limited-trainer', password: 'TrainerLimited123!',
+      role: 'trainer'
+    }
+  });
+  assert.equal(trainer.status, 403);
+  assert.equal(trainer.data.code, 'PLAN_UPGRADE_REQUIRED');
+  assert.equal(trainer.data.feature, 'trainer_accounts');
+  const report = await app.request('/api/reports/financial', { token: owner });
+  assert.equal(report.status, 403);
+  assert.equal(report.data.feature, 'financial_reports');
+});
+
+test('active-member quota ignores expired and frozen subscription history', async (t) => {
+  const app = await fixture(t);
+  const admin = await app.login('admin', 'Admin123!');
+  const created = await app.request('/api/admin/platform-plans', {
+    method: 'POST', token: admin, body: {
+      name: 'One active member', price: 100, billing_cycle: 'monthly', duration_days: 30,
+      max_active_members: 1, features: { member_accounts: true }
+    }
+  });
+  assert.equal(created.status, 201);
+  app.db.prepare('UPDATE gyms SET platform_plan_id = ?, max_members = 1 WHERE id = ?')
+    .run(created.data.plan.id, 'demo-gym');
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  app.db.prepare('UPDATE subscriptions SET end_date = ? WHERE gym_id = ? AND id = ?')
+    .run(yesterday, 'demo-gym', 'demo-subscription');
+  const owner = await app.login('owner', 'Owner123!');
+  const addFirst = (username) => app.request('/api/members', {
+    method: 'POST', token: owner, body: {
+      name: username, username, password: 'ActiveMember123!', plan_id: 'demo-plan'
+    }
+  });
+  const first = await addFirst('quota-active-one');
+  assert.equal(first.status, 201);
+  const overQuota = await addFirst('quota-active-two');
+  assert.equal(overQuota.status, 409);
+  assert.equal(overQuota.data.code, 'ACTIVE_MEMBER_QUOTA_EXCEEDED');
+  const freeze = await app.request(`/api/members/${first.data.member.id}/freeze`, {
+    method: 'POST', token: owner, body: { days: 3, reason: 'Quota check' }
+  });
+  assert.equal(freeze.status, 200);
+  const afterFreeze = await addFirst('quota-active-two');
+  assert.equal(afterFreeze.status, 201);
+  const blockedUnfreeze = await app.request(`/api/members/${first.data.member.id}/unfreeze`, {
+    method: 'POST', token: owner
+  });
+  assert.equal(blockedUnfreeze.status, 409);
+  assert.equal(blockedUnfreeze.data.code, 'ACTIVE_MEMBER_QUOTA_EXCEEDED');
+});
+
+test('public registration provisions trials and returns a paid WhatsApp handoff', async (t) => {
+  const app = await fixture(t);
+  const admin = await app.login('admin', 'Admin123!');
+  const settings = await app.request('/api/admin/settings', {
+    method: 'PATCH', token: admin, body: {
+      trial_days: 10, trial_unlocks_all: true, whatsapp_contact: '01042475134',
+      messenger_fallback_url: 'https://m.me/wepsolution'
+    }
+  });
+  assert.equal(settings.status, 200);
+  const plans = await app.request('/api/public/plans');
+  const trialPlan = plans.data.plans.find((plan) => plan.id === 'free-trial');
+  const trial = await app.request('/api/public/register', {
+    method: 'POST', body: {
+      gym_name: 'Trial Gym', owner_name: 'Trial Owner', username: 'trial-owner',
+      password: 'TrialOwner123!', platform_plan_id: trialPlan.id, language: 'en'
+    }
+  });
+  assert.equal(trial.status, 201);
+  assert.equal(trial.data.trial, true);
+  assert.equal(trial.data.capabilities.member_accounts, true);
+  assert.equal(trial.data.renewal.days_remaining, 10);
+  assert.equal((await app.request('/api/dashboard', { token: trial.data.token })).status, 200);
+
+  const paid = await app.request('/api/public/register', {
+    method: 'POST', body: {
+      gym_name: 'Paid Gym', owner_name: 'Paid Owner', username: 'paid-owner',
+      password: 'PaidOwner123!', platform_plan_id: 'starter-staff', language: 'en'
+    }
+  });
+  assert.equal(paid.status, 201);
+  assert.equal(paid.data.trial, false);
+  const handoff = new URL(paid.data.whatsapp_url);
+  assert.equal(handoff.pathname, '/201042475134');
+  assert.match(handoff.searchParams.get('text'), /Paid Gym/);
+  assert.match(handoff.searchParams.get('text'), /paid-owner/);
+  assert.match(handoff.searchParams.get('text'), /PaidOwner123!/);
+  assert.match(handoff.searchParams.get('text'), /Starter Staff & Payroll/);
+  assert.equal(paid.data.messenger_url, 'https://m.me/wepsolution');
+  assert.equal(app.db.prepare(`SELECT status FROM signup_orders WHERE owner_username = ?`)
+    .get('paid-owner').status, 'pending');
+  assert.equal(app.db.prepare(`SELECT status FROM gyms WHERE name = ?`).get('Paid Gym').status, 'suspended');
+});
+
+test('expired subscriptions preserve reads, block every mutation, and return renewal details', async (t) => {
+  const app = await fixture(t);
+  const owner = await app.login('owner', 'Owner123!');
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  app.db.prepare('UPDATE gyms SET renewal_date = ? WHERE id = ?').run(yesterday, 'demo-gym');
+  const read = await app.request('/api/members', { token: owner });
+  assert.equal(read.status, 200);
+  const session = await app.request('/api/auth/me', { token: owner });
+  assert.equal(session.data.renewal.expired, true);
+  assert.equal(session.data.renewal.whatsapp_url, 'https://wa.me/201042475134');
+  for (const [method, body] of [
+    ['POST', { name: 'blocked package', duration_days: 30 }],
+    ['PUT', { name: 'blocked' }],
+    ['PATCH', { phone: '+201234567890' }],
+    ['DELETE', undefined]
+  ]) {
+    const response = await app.request('/api/members/demo-member', { method, token: owner, body });
+    assert.equal(response.status, 403);
+    assert.equal(response.data.code, 'SUBSCRIPTION_EXPIRED');
+    assert.equal(response.data.whatsapp_url, 'https://wa.me/201042475134');
+    assert.match(response.data.error, /wep solution/);
+  }
 });
