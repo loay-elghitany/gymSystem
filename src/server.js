@@ -402,8 +402,9 @@ function checkGymActive(db, gymId) {
 }
 
 const platformFeatureKeys = [
-  'staff_management', 'payroll_and_leaves', 'trainer_accounts', 'member_accounts',
-  'store_pos', 'suppliers', 'qr_attendance', 'financial_reports', 'complaints'
+  'staff_management', 'payroll_leaves_advances_deductions', 'member_records_and_billing',
+  'trainer_accounts', 'member_accounts', 'qr_attendance', 'store_pos', 'suppliers',
+  'expenses', 'workout_nutrition', 'complaints', 'financial_reports'
 ];
 
 function platformSettings(db) {
@@ -412,13 +413,19 @@ function platformSettings(db) {
 }
 
 function gymCapabilities(db, gymId) {
-  const gym = db.prepare(`SELECT g.platform_plan_id, g.is_trial, g.trial_end, p.features
+  const gym = db.prepare(`SELECT g.platform_plan_id, g.platform_plan_features, g.is_trial, g.trial_end, p.features
     FROM gyms g LEFT JOIN platform_plans p ON p.id = g.platform_plan_id WHERE g.id = ?`)
     .get(gymId);
   if (!gym?.platform_plan_id) {
     return Object.fromEntries(platformFeatureKeys.map((feature) => [feature, true]));
   }
-  const features = JSON.parse(gym.features || '{}');
+  const features = JSON.parse(gym.platform_plan_features || gym.features || '{}');
+  if (features.payroll_leaves_advances_deductions === undefined && features.payroll_and_leaves !== undefined) {
+    features.payroll_leaves_advances_deductions = features.payroll_and_leaves;
+  }
+  if (features.member_records_and_billing === undefined && features.member_accounts !== undefined) {
+    features.member_records_and_billing = features.member_accounts;
+  }
   const settings = platformSettings(db);
   const activeTrial = Boolean(gym.is_trial && gym.trial_end >= new Date().toISOString().slice(0, 10));
   if (activeTrial && settings.trial_unlocks_all === 'true') {
@@ -432,15 +439,16 @@ function requireFeature(db, user, features) {
   const capabilities = gymCapabilities(db, user.gym_id);
   for (const feature of features) {
     if (!capabilities[feature]) {
+      const reportedFeature = feature === 'member_records_and_billing' && !capabilities.member_accounts
+        ? 'member_accounts' : feature;
       fail(403, 'هذه الميزة غير متاحة في خطتك؛ يرجى الترقية',
-        null, { code: 'PLAN_UPGRADE_REQUIRED', feature, upgrade_required: true });
+        null, { code: 'PLAN_UPGRADE_REQUIRED', feature: reportedFeature, upgrade_required: true });
     }
   }
 }
 
 function activeMemberCount(db, gymId) {
   return db.prepare(`SELECT COUNT(DISTINCT m.id) AS count FROM members m
-    JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id AND u.status = 'active'
     JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
     WHERE m.gym_id = ? AND s.status = 'active' AND s.frozen_at IS NULL
       AND s.start_date <= date('now') AND s.end_date >= date('now')
@@ -462,16 +470,17 @@ function memberHasActiveSubscription(db, gymId, memberId) {
 
 function requiredFeaturesForPath(pathname) {
   const groups = [
-    [/^\/api\/members(?:\/|$)|^\/api\/plans(?:\/|$)|^\/api\/checkins|^\/api\/check-in$|^\/api\/reception\/manual-check-in$|^\/api\/payment-requests|^\/api\/debts|^\/api\/renewals|^\/api\/referrals|^\/api\/reminders/, ['member_accounts']],
+    [/^\/api\/members(?:\/|$)|^\/api\/plans(?:\/|$)|^\/api\/checkins|^\/api\/check-in$|^\/api\/reception\/manual-check-in$|^\/api\/payment-requests|^\/api\/debts|^\/api\/renewals|^\/api\/referrals|^\/api\/reminders/, ['member_records_and_billing']],
     [/^\/api\/users(?:\/|$)/, ['staff_management']],
     [/^\/api\/staff\/attendance/, ['staff_management']],
-    [/^\/api\/(?:leaves|payroll)(?:\/|$)/, ['staff_management', 'payroll_and_leaves']],
+    [/^\/api\/(?:leaves|payroll)(?:\/|$)/, ['staff_management', 'payroll_leaves_advances_deductions']],
     [/^\/api\/store(?:\/|$)/, ['store_pos']],
     [/^\/api\/(?:suppliers|supplier-purchases|supplier-payments)(?:\/|$)/, ['suppliers']],
     [/^\/api\/(?:reception\/qr|occupancy|checkins|check-in)/, ['qr_attendance']],
-    [/^\/api\/reports\/financial$|^\/api\/expenses(?:\/|$)/, ['financial_reports']],
+    [/^\/api\/reports\/financial$/, ['financial_reports']],
+    [/^\/api\/expenses(?:\/|$)/, ['expenses']],
     [/^\/api\/complaints(?:\/|$)/, ['complaints']],
-    [/^\/api\/(?:exercises|exercise-catalog|workout-templates|foods|nutrition)(?:\/|$)/, ['trainer_accounts']]
+    [/^\/api\/(?:exercises|exercise-catalog|workout-templates|foods|nutrition)(?:\/|$)/, ['workout_nutrition', 'trainer_accounts']]
   ];
   return groups.flatMap(([pattern, features]) => pattern.test(pathname) ? features : []);
 }
@@ -995,9 +1004,9 @@ export function createApp(options = {}) {
 
     if (method === 'GET' && pathname === '/api/public/plans') {
       const settings = platformSettings(db);
-      const plans = db.prepare(`SELECT id, name, price, billing_cycle, duration_days,
-          max_active_members, is_trial, features
-        FROM platform_plans WHERE status = 'active' ORDER BY is_trial DESC, price, name`)
+      const plans = db.prepare(`SELECT id, name, name_ar, name_en, price, billing_cycle, duration_days,
+          max_active_members, is_trial, featured, sort_order, features
+        FROM platform_plans WHERE status = 'active' ORDER BY sort_order, is_trial DESC, price, name`)
         .all().map((plan) => ({ ...plan, features: JSON.parse(plan.features) }));
       return sendJson(response, 200, {
         plans,
@@ -1005,7 +1014,9 @@ export function createApp(options = {}) {
           trial_days: Number(settings.trial_days),
           trial_unlocks_all: settings.trial_unlocks_all === 'true',
           whatsapp_contact: settings.whatsapp_contact,
-          messenger_fallback_url: settings.messenger_fallback_url
+          messenger_fallback_url: settings.messenger_fallback_url,
+          whatsapp_message_template: settings.whatsapp_message_template,
+          show_wep_solution_contact: settings.show_wep_solution_contact === 'true'
         }
       });
     }
@@ -1030,18 +1041,25 @@ export function createApp(options = {}) {
       const ownerId = id();
       const contact = (settings.whatsapp_contact || '01042475134').replace(/\D/g, '');
       const whatsappNumber = contact.startsWith('0') ? `20${contact.slice(1)}` : contact;
-      const message = body.language === 'en'
-        ? `Hello, I registered ${gymName} for ${plan.name}. Username: ${username}. Password: ${password}. Please activate my account.`
-        : `مرحبًا، سجلت ${gymName} على خطة ${plan.name}. اسم المستخدم: ${username}. كلمة المرور: ${password}. يرجى تفعيل حسابي.`;
+      const configuredTemplate = settings.whatsapp_message_template;
+      const defaultTemplate = body.language === 'en'
+        ? 'Hello, I registered {gym_name} for {plan_name}. Username: {username}. Password: {password}. Please activate my account.'
+        : 'مرحبًا، سجلت {gym_name} على خطة {plan_name}. اسم المستخدم: {username}. كلمة المرور: {password}. يرجى تفعيل حسابي.';
+      const message = (configuredTemplate || defaultTemplate)
+        .replaceAll('{gym_name}', gymName)
+        .replaceAll('{plan_name}', plan.name)
+        .replaceAll('{username}', username)
+       .replaceAll('{password}', password);
       const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(message)}`;
       const messengerUrl = settings.messenger_fallback_url || null;
       runTransaction(db, () => {
         db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle,
-          subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end,
+          platform_plan_features)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(gymId, gymName, trial ? 'active' : 'suspended', today,
             plan.billing_cycle, plan.price, renewal, plan.max_active_members ?? 0,
-            randomBytes(32).toString('base64url'), plan.id, trial ? 1 : 0, trial ? renewal : null);
+           randomBytes(32).toString('base64url'), plan.id, trial ? 1 : 0, trial ? renewal : null, plan.features);
         db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
           VALUES (?, ?, ?, ?, ?, 'owner')`)
           .run(ownerId, gymId, username, hashPassword(password), ownerName);
@@ -1078,7 +1096,7 @@ export function createApp(options = {}) {
       const renewal = tenantRenewal(db, user.gym_id);
       if (renewal.expired) {
         fail(403, 'انتهى اشتراك الجيم. للتجديد تواصل مع wep solution عبر واتساب.',
-          null, { code: 'SUBSCRIPTION_EXPIRED', renewal, whatsapp_url: 'https://wa.me/201042475134' });
+          null, { code: 'SUBSCRIPTION_EXPIRED', renewal, whatsapp_url: renewal.whatsapp_url });
       }
     }
     if (user.role !== 'super_admin') {
@@ -1103,13 +1121,15 @@ export function createApp(options = {}) {
 
     if (method === 'GET' && pathname === '/api/admin/platform-plans') {
       requireRole(user, ['super_admin']);
-      const plans = db.prepare('SELECT * FROM platform_plans ORDER BY created_at, name').all()
+      const plans = db.prepare('SELECT * FROM platform_plans ORDER BY sort_order, created_at, name').all()
         .map((plan) => ({ ...plan, features: JSON.parse(plan.features) }));
       return sendJson(response, 200, { plans });
     }
     if (method === 'POST' && pathname === '/api/admin/platform-plans') {
       requireRole(user, ['super_admin']);
-      const name = requiredText(body.name, 'اسم الخطة');
+      const name = requiredText(body.name ?? body.name_ar ?? body.name_en, 'اسم الخطة');
+      const nameAr = typeof body.name_ar === 'string' ? body.name_ar : name;
+      const nameEn = typeof body.name_en === 'string' ? body.name_en : name;
       const billingCycle = body.billing_cycle || 'monthly';
       if (!['monthly', 'annual'].includes(billingCycle)) fail(400, 'دورة الفوترة غير صحيحة');
       const duration = positiveInteger(body.duration_days, 'مدة الخطة');
@@ -1122,16 +1142,39 @@ export function createApp(options = {}) {
           platformFeatureKeys.some((key) => features[key] !== undefined && typeof features[key] !== 'boolean')) {
         fail(400, 'إعدادات مزايا الخطة غير صحيحة');
       }
+      if (features.member_records_and_billing === undefined && features.member_accounts !== undefined) {
+        features.member_records_and_billing = features.member_accounts;
+      }
+      if (features.payroll_leaves_advances_deductions === undefined && features.payroll_and_leaves !== undefined) {
+        features.payroll_leaves_advances_deductions = features.payroll_and_leaves;
+      }
       const planId = id();
       db.prepare(`INSERT INTO platform_plans
-        (id, name, price, billing_cycle, duration_days, max_active_members, is_trial, features)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(planId, name, price, billingCycle, duration, quota, body.is_trial ? 1 : 0,
+        (id, name, name_ar, name_en, price, billing_cycle, duration_days, max_active_members,
+         is_trial, featured, sort_order, features)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(planId, name, nameAr, nameEn, price, billingCycle, duration, quota, body.is_trial ? 1 : 0,
+          body.featured ? 1 : 0, nonnegativeInteger(body.sort_order ?? 0, 'ترتيب الخطة'),
           JSON.stringify(Object.fromEntries(platformFeatureKeys.map((key) => [key, features[key] === true]))));
       const plan = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
       return sendJson(response, 201, { plan: { ...plan, features: JSON.parse(plan.features) } });
     }
+    if (method === 'POST' && pathname === '/api/admin/platform-plans/reorder') {
+      requireRole(user, ['super_admin']);
+      if (!Array.isArray(body.ids)) fail(400, 'ترتيب الخطط غير صحيح');
+      const update = db.prepare('UPDATE platform_plans SET sort_order = ? WHERE id = ?');
+      body.ids.forEach((planId, index) => update.run(index, planId));
+      return sendJson(response, 200, { ok: true });
+    }
     const platformPlanEdit = pathname.match(/^\/api\/admin\/platform-plans\/([^/]+)$/);
+    if (method === 'DELETE' && platformPlanEdit) {
+      requireRole(user, ['super_admin']);
+      const planId = decodeURIComponent(platformPlanEdit[1]);
+      const inUse = db.prepare('SELECT 1 FROM gyms WHERE platform_plan_id = ? LIMIT 1').get(planId);
+      if (inUse) fail(409, 'لا يمكن حذف خطة مرتبطة بجيمات');
+      db.prepare('DELETE FROM platform_plans WHERE id = ?').run(planId);
+      return sendJson(response, 200, { ok: true });
+    }
     if (method === 'PATCH' && platformPlanEdit) {
       requireRole(user, ['super_admin']);
       const planId = decodeURIComponent(platformPlanEdit[1]);
@@ -1142,7 +1185,15 @@ export function createApp(options = {}) {
           platformFeatureKeys.some((key) => features[key] !== undefined && typeof features[key] !== 'boolean')) {
         fail(400, 'إعدادات مزايا الخطة غير صحيحة');
       }
+      if (features.member_records_and_billing === undefined && features.member_accounts !== undefined) {
+        features.member_records_and_billing = features.member_accounts;
+      }
+      if (features.payroll_leaves_advances_deductions === undefined && features.payroll_and_leaves !== undefined) {
+        features.payroll_leaves_advances_deductions = features.payroll_and_leaves;
+      }
       const name = body.name === undefined ? plan.name : requiredText(body.name, 'اسم الخطة');
+      const nameAr = body.name_ar === undefined ? plan.name_ar || plan.name : requiredText(body.name_ar, 'اسم الخطة بالعربية');
+      const nameEn = body.name_en === undefined ? plan.name_en || plan.name : requiredText(body.name_en, 'Plan English name');
       const price = body.price === undefined ? plan.price : positiveNumber(body.price, 'سعر الخطة', true);
       const cycle = body.billing_cycle ?? plan.billing_cycle;
       const duration = body.duration_days === undefined ? plan.duration_days :
@@ -1152,14 +1203,21 @@ export function createApp(options = {}) {
           nonnegativeInteger(body.max_active_members, 'حد الأعضاء النشطين');
       const isTrial = body.is_trial === undefined ? plan.is_trial : body.is_trial ? 1 : 0;
       const status = body.status ?? plan.status;
+      const featured = body.featured === undefined ? plan.featured : body.featured ? 1 : 0;
+      const sortOrder = body.sort_order === undefined ? plan.sort_order : nonnegativeInteger(body.sort_order, 'ترتيب الخطة');
       if (!['monthly', 'annual'].includes(cycle) || !['active', 'inactive'].includes(status)) {
         fail(400, 'دورة الفوترة أو حالة الخطة غير صحيحة');
       }
-      db.prepare(`UPDATE platform_plans SET name = ?, price = ?, billing_cycle = ?, duration_days = ?,
-        max_active_members = ?, is_trial = ?, features = ?, status = ? WHERE id = ?`)
-        .run(name, price, cycle, duration, quota, isTrial,
+      db.prepare(`UPDATE platform_plans SET name = ?, name_ar = ?, name_en = ?, price = ?, billing_cycle = ?, duration_days = ?,
+        max_active_members = ?, is_trial = ?, featured = ?, sort_order = ?, features = ?, status = ? WHERE id = ?`)
+        .run(name, nameAr, nameEn, price, cycle, duration, quota, isTrial, featured, sortOrder,
           JSON.stringify(Object.fromEntries(platformFeatureKeys.map((key) => [key, features[key] === true]))),
           status, planId);
+      if (body.apply_to === 'existing') {
+        if (body.confirm_existing !== true) fail(400, 'تأكيد تطبيق التغييرات على الجيمات الموجودة مطلوب');
+        db.prepare(`UPDATE gyms SET platform_plan_features = ?
+          WHERE platform_plan_id = ?`).run(db.prepare('SELECT features FROM platform_plans WHERE id = ?').get(planId).features, planId);
+      }
       const updated = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
       return sendJson(response, 200, { plan: { ...updated, features: JSON.parse(updated.features) } });
     }
@@ -1170,7 +1228,9 @@ export function createApp(options = {}) {
         trial_days: Number(settings.trial_days),
         trial_unlocks_all: settings.trial_unlocks_all === 'true',
         whatsapp_contact: settings.whatsapp_contact,
-        messenger_fallback_url: settings.messenger_fallback_url
+        messenger_fallback_url: settings.messenger_fallback_url,
+        whatsapp_message_template: settings.whatsapp_message_template,
+        show_wep_solution_contact: settings.show_wep_solution_contact === 'true'
       });
     }
     if (pathname === '/api/admin/settings' && method === 'PATCH') {
@@ -1185,7 +1245,11 @@ export function createApp(options = {}) {
         whatsapp_contact: body.whatsapp_contact === undefined ? settings.whatsapp_contact :
           requiredText(body.whatsapp_contact, 'رقم واتساب', 40),
         messenger_fallback_url: body.messenger_fallback_url === undefined ?
-          settings.messenger_fallback_url : body.messenger_fallback_url
+          settings.messenger_fallback_url : body.messenger_fallback_url,
+        whatsapp_message_template: body.whatsapp_message_template === undefined ?
+          settings.whatsapp_message_template : String(body.whatsapp_message_template),
+        show_wep_solution_contact: body.show_wep_solution_contact === undefined ?
+          settings.show_wep_solution_contact : String(Boolean(body.show_wep_solution_contact))
       };
       if (!/^[+()\d\s.-]+$/.test(next.whatsapp_contact)) fail(400, 'رقم واتساب غير صحيح');
       if (typeof next.messenger_fallback_url !== 'string') fail(400, 'رابط ماسنجر غير صحيح');
@@ -1201,7 +1265,9 @@ export function createApp(options = {}) {
         trial_days: Number(next.trial_days),
         trial_unlocks_all: next.trial_unlocks_all === 'true',
         whatsapp_contact: next.whatsapp_contact,
-        messenger_fallback_url: next.messenger_fallback_url
+        messenger_fallback_url: next.messenger_fallback_url,
+        whatsapp_message_template: next.whatsapp_message_template,
+        show_wep_solution_contact: next.show_wep_solution_contact === 'true'
       });
     }
 
@@ -1210,7 +1276,6 @@ export function createApp(options = {}) {
       const gyms = db.prepare(`
         SELECT g.*, p.name AS platform_plan_name, p.max_active_members,
           (SELECT COUNT(DISTINCT m.id) FROM members m
-            JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id AND u.status = 'active'
             JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
             WHERE m.gym_id = g.id AND s.status = 'active' AND s.frozen_at IS NULL
               AND s.start_date <= date('now') AND s.end_date >= date('now')
@@ -1252,11 +1317,12 @@ export function createApp(options = {}) {
       }
       runTransaction(db, () => {
         db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle,
-          subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end)
-          VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end,
+          platform_plan_features)
+          VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(gymId, gymName, start, cycle, price, renewal, maxMembers,
             randomBytes(32).toString('base64url'), platformPlan?.id || null, trial ? 1 : 0,
-            trial ? renewal : null);
+            trial ? renewal : null, platformPlan?.features || null);
         db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
           VALUES (?, ?, ?, ?, ?, 'owner')`)
           .run(ownerId, gymId, ownerUsername, hashPassword(ownerPassword),
@@ -3276,7 +3342,6 @@ export function createApp(options = {}) {
           SUM(CASE WHEN gyms.renewal_date BETWEEN date('now') AND date('now', '+30 day') THEN 1 ELSE 0 END) AS expiring_gyms,
           COALESCE(SUM(CASE WHEN COALESCE(platform_plans.max_active_members, gyms.max_members) = 0 OR
             CAST((SELECT COUNT(DISTINCT m.id) FROM members m
-              JOIN users u ON u.gym_id = m.gym_id AND u.id = m.user_id AND u.status = 'active'
               JOIN subscriptions s ON s.gym_id = m.gym_id AND s.member_id = m.id
               WHERE m.gym_id = gyms.id AND s.status = 'active' AND s.frozen_at IS NULL
                 AND s.start_date <= date('now') AND s.end_date >= date('now')

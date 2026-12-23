@@ -51,11 +51,15 @@ export function createDatabase(
     CREATE TABLE IF NOT EXISTS platform_plans (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      name_ar TEXT NOT NULL DEFAULT '',
+      name_en TEXT NOT NULL DEFAULT '',
       price REAL NOT NULL DEFAULT 0 CHECK (price >= 0),
       billing_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK (billing_cycle IN ('monthly', 'annual')),
       duration_days INTEGER NOT NULL CHECK (duration_days > 0),
       max_active_members INTEGER CHECK (max_active_members IS NULL OR max_active_members >= 0),
       is_trial INTEGER NOT NULL DEFAULT 0 CHECK (is_trial IN (0, 1)),
+      featured INTEGER NOT NULL DEFAULT 0 CHECK (featured IN (0, 1)),
+      sort_order INTEGER NOT NULL DEFAULT 0,
       features TEXT NOT NULL DEFAULT '{}',
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -623,12 +627,29 @@ export function createDatabase(
   for (const [column, definition] of [
     ['platform_plan_id', 'TEXT'],
     ['is_trial', 'INTEGER NOT NULL DEFAULT 0'],
-    ['trial_end', 'TEXT']
+    ['trial_end', 'TEXT'],
+    ['platform_plan_features', 'TEXT']
   ]) {
     if (!gymColumns.some((item) => item.name === column)) {
       db.exec(`ALTER TABLE gyms ADD COLUMN ${column} ${definition}`);
     }
   }
+  const platformPlanColumns = db.prepare('PRAGMA table_info(platform_plans)').all();
+  for (const [column, definition] of [
+    ['name_ar', "TEXT NOT NULL DEFAULT ''"],
+    ['name_en', "TEXT NOT NULL DEFAULT ''"],
+    ['featured', 'INTEGER NOT NULL DEFAULT 0'],
+    ['sort_order', 'INTEGER NOT NULL DEFAULT 0']
+  ]) {
+    if (!platformPlanColumns.some((item) => item.name === column)) {
+      db.exec(`ALTER TABLE platform_plans ADD COLUMN ${column} ${definition}`);
+    }
+  }
+  db.exec(`UPDATE platform_plans SET name_ar = name WHERE name_ar = '';
+    UPDATE platform_plans SET name_en = name WHERE name_en = '';
+    UPDATE gyms SET platform_plan_features = (
+      SELECT features FROM platform_plans WHERE platform_plans.id = gyms.platform_plan_id
+    ) WHERE platform_plan_id IS NOT NULL AND (platform_plan_features IS NULL OR platform_plan_features = '')`);
   if (!planColumns.some((column) => column.name === 'sessions_per_week')) {
     db.exec('ALTER TABLE plans ADD COLUMN sessions_per_week INTEGER');
   }
@@ -798,40 +819,51 @@ export function createDatabase(
     ON workout_exercises(gym_id, id)`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_nutrition_plans_gym_id
     ON nutrition_plans(gym_id, id)`);
-  const platformFeatures = {
+  const fullFeatures = {
     staff_management: true,
-    payroll_and_leaves: true,
+    payroll_leaves_advances_deductions: true,
+    member_records_and_billing: true,
     trainer_accounts: true,
     member_accounts: true,
+    qr_attendance: true,
     store_pos: true,
     suppliers: true,
-    qr_attendance: true,
-    financial_reports: true,
-    complaints: true
+    expenses: true,
+    workout_nutrition: true,
+    complaints: true,
+    financial_reports: true
   };
-  db.prepare(`INSERT OR IGNORE INTO platform_plans
-    (id, name, price, billing_cycle, duration_days, max_active_members, is_trial, features)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run('starter-staff', 'Starter Staff & Payroll', 500, 'monthly', 30, 0, 0,
-      JSON.stringify({
-        ...platformFeatures,
-        trainer_accounts: false,
-        member_accounts: false,
-        store_pos: false,
-        suppliers: false,
-        qr_attendance: false,
-        financial_reports: false,
-        complaints: false
-      }));
-  db.prepare(`INSERT OR IGNORE INTO platform_plans
-    (id, name, price, billing_cycle, duration_days, max_active_members, is_trial, features)
-    VALUES ('free-trial', 'Free Trial', 0, 'monthly', 7, 25, 1, ?)`)
-    .run(JSON.stringify(platformFeatures));
+  const tier1Features = {
+    ...fullFeatures,
+    trainer_accounts: false,
+    member_accounts: false,
+    qr_attendance: false,
+    store_pos: false,
+    suppliers: false,
+    workout_nutrition: false,
+    complaints: false
+  };
+  const tier2Features = { ...tier1Features, trainer_accounts: true, member_accounts: true };
+  const presets = [
+    ['free-trial', 'Free Trial', 'التجربة المجانية', 'Free Trial', 0, 'monthly', 7, null, 1, 1, 0, fullFeatures],
+    ['starter-staff', 'Starter Staff & Payroll', 'الفئة 1 - التشغيل والموظفون', 'Tier 1 - Operations & Staff', 500, 'monthly', 30, 0, 0, 0, 1, tier1Features],
+    ['growth', 'Tier 2 - Growth', 'الفئة 2 - النمو', 'Tier 2 - Growth', 900, 'monthly', 30, 50, 0, 1, 2, tier2Features],
+    ['scale', 'Tier 3 - Scale', 'الفئة 3 - التوسع', 'Tier 3 - Scale', 1500, 'monthly', 30, 100, 0, 0, 3, { ...tier2Features, qr_attendance: true, store_pos: true, suppliers: true, expenses: true, workout_nutrition: true, complaints: true, financial_reports: true }]
+  ];
+  const insertPreset = db.prepare(`INSERT OR IGNORE INTO platform_plans
+    (id, name, name_ar, name_en, price, billing_cycle, duration_days, max_active_members,
+     is_trial, featured, sort_order, features)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (const [id, name, nameAr, nameEn, price, cycle, duration, quota, trial, featured, sortOrder, features] of presets) {
+    insertPreset.run(id, name, nameAr, nameEn, price, cycle, duration, quota, trial, featured, sortOrder, JSON.stringify(features));
+  }
   const defaultSettings = [
     ['trial_days', '7'],
     ['trial_unlocks_all', 'true'],
     ['whatsapp_contact', '01042475134'],
-    ['messenger_fallback_url', '']
+    ['messenger_fallback_url', ''],
+    ['whatsapp_message_template', 'مرحبًا، أرغب في تسجيل {gym_name} للحساب {username} بكلمة المرور {password} وخطة {plan_name}.'],
+    ['show_wep_solution_contact', 'true']
   ];
   const insertSetting = db.prepare('INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)');
   for (const setting of defaultSettings) insertSetting.run(...setting);

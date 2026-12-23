@@ -161,14 +161,17 @@ function toast(message, error = false) {
 
 const featureLabels = {
   staff_management: "إدارة الموظفين",
-  payroll_and_leaves: "الرواتب والإجازات",
+  payroll_leaves_advances_deductions: "الرواتب والإجازات والسلف والخصومات",
+  member_records_and_billing: "سجل الأعضاء والفوترة",
   trainer_accounts: "حسابات المدربين",
   member_accounts: "حسابات الأعضاء",
+  qr_attendance: "الحضور عبر QR",
   store_pos: "المتجر ونقطة البيع",
   suppliers: "الموردون",
-  qr_attendance: "الحضور عبر QR",
-  financial_reports: "التقارير المالية",
-  complaints: "الشكاوى"
+  expenses: "المصروفات",
+  workout_nutrition: "خطط التمارين والتغذية",
+  complaints: "الشكاوى",
+  financial_reports: "التقارير المالية"
 };
 
 function publicPlanCards(plans) {
@@ -210,6 +213,12 @@ async function loadPublicPlanChoices(selectedId) {
     });
   });
 }
+
+window.addEventListener("storage", (event) => {
+  if (event.key === "gym-plan-order-revision" && !token()) {
+    loadPublicPlanChoices().catch((error) => toast(error.message, true));
+  }
+});
 
 function loginScreen() {
   app.innerHTML = `
@@ -1633,10 +1642,15 @@ async function renderAdmin() {
             <label class="field">${localeText("رقم واتساب الافتراضي", language)}<input name="whatsapp_contact" value="${esc(settings.whatsapp_contact)}" required></label>
             <label class="field">${localeText("رابط ماسنجر الاحتياطي", language)}<input type="url" name="messenger_fallback_url"
               value="${esc(settings.messenger_fallback_url)}"></label>
+            <label class="field">${localeText("قالب رسالة واتساب", language)}<textarea name="whatsapp_message_template">${esc(settings.whatsapp_message_template || "")}</textarea></label>
+            <label class="template-save-toggle"><input type="checkbox" name="show_wep_solution_contact"
+              ${settings.show_wep_solution_contact ? "checked" : ""}>${localeText("عرض معلومات wep solution في التنبيهات", language)}</label>
             <button class="button">${localeText("حفظ الإعدادات", language)}</button></form>`, "span-6")}
           ${card("إضافة / تعديل خطة المنصة", `<form id="platform-plan-form" class="form-grid">
             <input type="hidden" name="id">
             <label class="field">${localeText("اسم الخطة", language)}<input name="name" required></label>
+            <label class="field">${localeText("الاسم بالعربية", language)}<input name="name_ar"></label>
+            <label class="field">${localeText("الاسم بالإنجليزية", language)}<input name="name_en"></label>
             <label class="field">${localeText("السعر", language)}<input type="number" name="price" min="0" step="0.01" value="0" required></label>
             <label class="field">${localeText("دورة الفوترة", language)}<select name="billing_cycle">
               <option value="monthly">${localeText("شهري", language)}</option><option value="annual">${localeText("سنوي", language)}</option></select></label>
@@ -1644,22 +1658,43 @@ async function renderAdmin() {
             <label class="field">${localeText("حد الأعضاء النشطين (0 بلا حسابات أعضاء)", language)}
               <input type="number" name="max_active_members" min="0" value="0"></label>
             <label class="template-save-toggle"><input type="checkbox" name="is_trial" value="true">${localeText("خطة تجريبية / مجانية", language)}</label>
+            <label class="template-save-toggle"><input type="checkbox" name="featured" value="true">${localeText("خطة مميزة", language)}</label>
+            <label class="field">${localeText("ترتيب الخطة", language)}<input type="number" name="sort_order" min="0" value="0"></label>
+            <label class="field">${localeText("تطبيق التغييرات", language)}<select name="apply_to">
+              <option value="new">${localeText("الجيمات الجديدة فقط", language)}</option>
+              <option value="existing">${localeText("الجيمات الموجودة على الخطة", language)}</option></select></label>
+            <p class="hint full plan-apply-hint">${localeText("اختر النطاق بوضوح: الجيمات الجديدة فقط افتراضيًا، أو الجيمات الموجودة على هذه الخطة بعد التأكيد.", language)}</p>
+            <label class="template-save-toggle"><input type="checkbox" name="confirm_existing">${localeText("تأكيد تطبيق التغييرات على الجيمات الموجودة", language)}</label>
             <fieldset class="feature-checks"><legend>${localeText("مزايا الخطة", language)}</legend>
               ${Object.entries(featureLabels).map(([key, label]) => `<label class="template-save-toggle">
                 <input type="checkbox" name="feature_${key}" value="true">${localeText(label, language)}</label>`).join("")}</fieldset>
             <button class="button">${localeText("حفظ الخطة", language)}</button>
             <button type="button" class="button secondary" data-platform-plan-reset>${localeText("إلغاء التعديل", language)}</button>
           </form>`, "span-6")}
-          ${card("خطط المنصة", table(platformPlans, ["الخطة", "السعر", "المدة", "حد الأعضاء", "المزايا", "الحالة", "الإجراء"],
-            (plan) => `<tr><td>${esc(plan.name)}${plan.is_trial ? ` · ${localeText("تجربة مجانية", language)}` : ""}</td>
+          ${card("خطط المنصة", `<div id="plan-reorder-status" class="plan-reorder-status" role="status" aria-live="polite"></div>
+            ${table(platformPlans, ["الخطة", "السعر", "المدة", "الحالة", "الإجراء"],
+            (plan) => {
+              const recordsEnabled = plan.features.member_records_and_billing || plan.features.payroll_leaves_advances_deductions;
+              const portalsEnabled = plan.features.trainer_accounts || plan.features.member_accounts;
+              return `<tr data-platform-plan-row="${esc(plan.id)}"><td><strong>${esc(plan.name)}</strong>${plan.is_trial ? ` · ${localeText("تجربة مجانية", language)}` : ""}
+                <div class="plan-capability-chips">
+                  <span class="plan-chip ${recordsEnabled ? "" : "off"}">${localeText("السجلات والرواتب", language)}</span>
+                  <span class="plan-chip ${portalsEnabled ? "" : "off"}">${localeText("بوابات المدرب والعضو", language)}</span>
+                  <span class="plan-chip">${localeText("حصة الأعضاء النشطين", language)}: ${plan.max_active_members === null ? localeText("غير محدود", language) : number(plan.max_active_members)}</span>
+                </div></td>
               <td>${money(plan.price)} / ${localeText(plan.billing_cycle, language)}</td>
               <td>${number(plan.duration_days)} ${localeText("يوم", language)}</td>
-              <td>${plan.max_active_members ?? "—"}</td>
-              <td>${Object.entries(plan.features).filter(([, enabled]) => enabled)
-                .map(([key]) => localeText(featureLabels[key] || key, language)).join("، ") || "—"}</td>
               <td>${localeText(plan.status, language)}</td>
-              <td><button class="button small secondary" data-platform-plan-edit="${esc(plan.id)}"
-                data-plan="${esc(JSON.stringify(plan))}">${localeText("تعديل", language)}</button></td></tr>`), "span-12")}
+              <td><div class="plan-actions">
+                <button type="button" class="button small secondary" data-platform-plan-edit="${esc(plan.id)}"
+                  data-plan="${esc(JSON.stringify(plan))}">${localeText("تعديل", language)}</button>
+                <button type="button" class="button small danger" data-platform-plan-delete="${esc(plan.id)}">${localeText("حذف", language)}</button>
+                <button type="button" class="button small plan-move" data-plan-move="up" data-plan-id="${esc(plan.id)}"
+                  aria-label="${localeText("نقل الخطة إلى أعلى", language)}">${localeText("للأعلى", language)}</button>
+                <button type="button" class="button small plan-move" data-plan-move="down" data-plan-id="${esc(plan.id)}"
+                  aria-label="${localeText("نقل الخطة إلى أسفل", language)}">${localeText("للأسفل", language)}</button>
+              </div></td></tr>`;
+            })}`, "span-12")}
         </div>
       </section>
     </div>`;
@@ -2338,6 +2373,7 @@ function bindForms() {
     const data = Object.fromEntries(formData);
     data.trial_days = Number(data.trial_days);
     data.trial_unlocks_all = formData.has("trial_unlocks_all");
+    data.show_wep_solution_contact = formData.has("show_wep_solution_contact");
     data.messenger_fallback_url = data.messenger_fallback_url || "";
     await submitForm(() => api("/api/admin/settings", { method: "PATCH", body: data }));
   });
@@ -2352,6 +2388,9 @@ function bindForms() {
     data.duration_days = Number(data.duration_days);
     data.max_active_members = data.max_active_members === "" ? null : Number(data.max_active_members);
     data.is_trial = formData.has("is_trial");
+    data.featured = formData.has("featured");
+    data.sort_order = Number(data.sort_order || 0);
+    data.confirm_existing = formData.has("confirm_existing");
     data.features = Object.fromEntries(Object.keys(featureLabels).map((key) =>
       [key, formData.has(`feature_${key}`)]));
     const path = planId ? `/api/admin/platform-plans/${encodeURIComponent(planId)}` :
@@ -2364,16 +2403,71 @@ function bindForms() {
       const form = document.querySelector("#platform-plan-form");
       form.elements.namedItem("id").value = plan.id;
       form.elements.namedItem("name").value = plan.name;
+      form.elements.namedItem("name_ar").value = plan.name_ar || "";
+      form.elements.namedItem("name_en").value = plan.name_en || "";
       form.elements.namedItem("price").value = plan.price;
       form.elements.namedItem("billing_cycle").value = plan.billing_cycle;
       form.elements.namedItem("duration_days").value = plan.duration_days;
       form.elements.namedItem("max_active_members").value = plan.max_active_members ?? "";
       form.elements.namedItem("is_trial").checked = Boolean(plan.is_trial);
+      form.elements.namedItem("featured").checked = Boolean(plan.featured);
+      form.elements.namedItem("sort_order").value = plan.sort_order ?? 0;
       Object.keys(featureLabels).forEach((key) => {
         form.elements.namedItem(`feature_${key}`).checked = plan.features[key] === true;
       });
       form.elements.namedItem("name").focus();
     }));
+  document.querySelectorAll("[data-platform-plan-delete]").forEach((button) =>
+    button.addEventListener("click", async () => {
+      if (!confirm(localeText("هل تريد حذف هذه الخطة؟", language))) return;
+      await submitForm(() => api(`/api/admin/platform-plans/${encodeURIComponent(button.dataset.platformPlanDelete)}`, { method: "DELETE" }));
+    }));
+  const planRows = () => Array.from(document.querySelectorAll("[data-platform-plan-row]"));
+  const refreshPlanMoveButtons = () => {
+    const rows = planRows();
+    rows.forEach((row, index) => {
+      const up = row.querySelector('[data-plan-move="up"]');
+      const down = row.querySelector('[data-plan-move="down"]');
+      if (up) up.disabled = index === 0;
+      if (down) down.disabled = index === rows.length - 1;
+    });
+  };
+  refreshPlanMoveButtons();
+  document.querySelectorAll("[data-plan-move]").forEach((button) => button.addEventListener("click", async () => {
+    const tbody = button.closest("tbody");
+    if (!tbody) return;
+    const row = button.closest("[data-platform-plan-row]");
+    const rows = planRows();
+    const index = rows.indexOf(row);
+    const direction = button.dataset.planMove;
+    const targetIndex = direction === "up" ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= rows.length) return;
+
+    const originalIds = rows.map((item) => item.dataset.platformPlanRow);
+    const status = document.querySelector("#plan-reorder-status");
+    if (status) status.textContent = localeText("جارٍ حفظ الترتيب...", language);
+    document.querySelectorAll("[data-plan-move]").forEach((control) => { control.disabled = true; });
+    const targetRow = rows[targetIndex];
+    if (direction === "up") tbody.insertBefore(row, targetRow);
+    else tbody.insertBefore(targetRow, row);
+    refreshPlanMoveButtons();
+
+    const ids = planRows().map((item) => item.dataset.platformPlanRow);
+    try {
+      await api("/api/admin/platform-plans/reorder", { method: "POST", body: { ids } });
+      localStorage.setItem("gym-plan-order-revision", String(Date.now()));
+      if (status) status.textContent = localeText("تم حفظ الترتيب", language);
+      await renderDashboard();
+      toast(localeText("تم حفظ الترتيب", language));
+    } catch (error) {
+      const currentRows = planRows();
+      const rowMap = new Map(currentRows.map((item) => [item.dataset.platformPlanRow, item]));
+      originalIds.forEach((id) => tbody.append(rowMap.get(id)));
+      refreshPlanMoveButtons();
+      if (status) status.textContent = "";
+      toast(localeText("تعذر حفظ الترتيب. تم استعادة الترتيب السابق.", language), true);
+    }
+  }));
   document.querySelector("[data-platform-plan-reset]")?.addEventListener("click", () => {
     document.querySelector("#platform-plan-form")?.reset();
     document.querySelector("#platform-plan-form").elements.namedItem("id").value = "";
