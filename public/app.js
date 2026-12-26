@@ -307,6 +307,7 @@ function loginScreen() {
         <form id="signup-form" class="form-grid">
           <label class="field">${localeText("اسم الجيم", language)}<input name="gym_name" required></label>
           <label class="field">${localeText("اسم صاحب الجيم", language)}<input name="owner_name" required></label>
+          <label class="field">${localeText("رقم هاتف صاحب الجيم", language)}<input name="owner_phone" type="tel" inputmode="tel" autocomplete="tel" minlength="7" maxlength="20" pattern="[+0-9 ().-]{7,20}" required></label>
           <label class="field">${localeText("اسم المستخدم", language)}<input name="username" autocomplete="username" required></label>
           <label class="field">${localeText("كلمة المرور", language)}<input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
           <label class="field full">${localeText("اختر خطة المنصة", language)}<select id="signup-plan" name="platform_plan_id" required></select></label>
@@ -371,6 +372,12 @@ function loginScreen() {
     event.preventDefault();
     const form = event.currentTarget;
     const data = Object.fromEntries(new FormData(form));
+    const phoneDigits = String(data.owner_phone || "").replace(/\D/g, "");
+    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      const output = document.querySelector("#signup-result");
+      output.innerHTML = `<div class="notice error" role="alert">${esc(localeText("رقم هاتف صاحب الجيم غير صحيح", language))}</div>`;
+      return;
+    }
     data.language = language;
     const output = document.querySelector("#signup-result");
     output.innerHTML = "";
@@ -1541,13 +1548,14 @@ async function renderAdmin() {
   ]);
   const gyms = result.gyms;
   const platformPlans = platformPlanResult.plans;
-  const gymTable = table(gyms, ["الجيم", "الخطة", "الأعضاء / الحد", "التجديد", "الحالة", "الإجراء"],
+  const gymTable = table(gyms, ["الجيم", "هاتف المالك", "الخطة", "الأعضاء / الحد", "التجديد", "الحالة", "الإجراء"],
     (gym) => {
       const quotaLimit = gym.platform_plan_id ? gym.max_active_members ?? 0 : gym.max_members;
       const quotaPercent = quotaLimit ? Math.min(1, gym.active_member_count / quotaLimit) : 1;
       const atRisk = quotaPercent >= 0.9 || gym.renewal_days <= 30;
       return `<tr class="${atRisk ? "at-risk" : ""}" data-gym-row="${esc(`${gym.name} ${gym.status} ${gym.billing_cycle}`.toLocaleLowerCase())}">
       <td><strong>${esc(gym.name)}</strong><small class="table-subtitle">${esc(gym.id)}</small></td>
+      <td>${gym.owner_phone ? `<a href="tel:${esc(gym.owner_phone)}">${esc(gym.owner_phone)}</a><small class="table-subtitle"><a target="_blank" rel="noopener noreferrer" href="https://wa.me/${esc(gym.owner_phone.replace(/\D/g, "").replace(/^0/, "20"))}">${localeText("واتساب", language)}</a></small>` : "—"}</td>
       <td><span class="badge">${esc(gym.platform_plan_name || localeText(gym.billing_cycle, language))}</span><small class="table-subtitle">${money(gym.subscription_price)} / ${localeText(gym.billing_cycle, language)}</small></td>
       <td><div class="quota-label"><strong>${number(gym.active_member_count)} / ${quotaLimit || "—"}</strong><span>${Math.round(quotaPercent * 100)}%</span></div>
         <div class="quota-track"><i class="${quotaPercent >= 0.9 ? "warning" : ""}" style="width:${Math.round(quotaPercent * 100)}%"></i></div></td>
@@ -1558,7 +1566,8 @@ async function renderAdmin() {
         data-name="${esc(gym.name)}" data-cycle="${esc(gym.billing_cycle)}" data-start="${esc(gym.subscription_start)}"
         data-renewal="${esc(gym.renewal_date)}" data-price="${gym.subscription_price}" data-quota="${gym.max_members}"
         data-platform-plan="${esc(gym.platform_plan_id || "")}">تعديل الاشتراك</button>
-      <button class="button small ${gym.status === "active" ? "danger" : ""}" data-gym-status="${esc(gym.id)}" data-status="${gym.status === "active" ? "suspended" : "active"}">${localeText(gym.status === "active" ? "إيقاف" : "تفعيل", language)}</button></div></td></tr>`;
+      <button class="button small ${gym.status === "active" ? "danger" : ""}" data-gym-status="${esc(gym.id)}" data-status="${gym.status === "active" ? "suspended" : "active"}">${localeText(gym.status === "active" ? "إيقاف" : "تفعيل", language)}</button>
+      <button class="button small danger" data-gym-delete="${esc(gym.id)}" data-gym-name="${esc(gym.name)}">${localeText("حذف الجيم", language)}</button></div></td></tr>`;
     });
   const riskGyms = gyms.filter((gym) => {
     const limit = gym.platform_plan_id ? gym.max_active_members ?? 0 : gym.max_members;
@@ -2611,6 +2620,14 @@ function bindForms() {
       await api(`/api/admin/gyms/${encodeURIComponent(button.dataset.gymStatus)}`, {
         method: "PATCH", body: { status: button.dataset.status }
       });
+      await renderDashboard();
+      toast(ar.messages.success);
+    } catch (error) { toast(error.message, true); }
+  }));
+  document.querySelectorAll("[data-gym-delete]").forEach((button) => button.addEventListener("click", async () => {
+    if (!confirm(`${localeText("هل تريد حذف الجيم نهائيًا؟", language)}\n${button.dataset.gymName}\n${localeText("سيتم حذف بياناته التابعة ولا يمكن التراجع.", language)}`)) return;
+    try {
+      await api(`/api/admin/gyms/${encodeURIComponent(button.dataset.gymDelete)}`, { method: "DELETE" });
       await renderDashboard();
       toast(ar.messages.success);
     } catch (error) { toast(error.message, true); }

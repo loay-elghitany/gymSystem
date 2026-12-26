@@ -1569,6 +1569,20 @@ test('active-member quota ignores expired and frozen subscription history', asyn
 test('public registration provisions trials and returns a paid WhatsApp handoff', async (t) => {
   const app = await fixture(t);
   const admin = await app.login('admin', 'Admin123!');
+  const plansForValidation = await app.request('/api/public/plans');
+  const trialPlanForValidation = plansForValidation.data.plans.find((plan) => plan.id === 'free-trial');
+  const missingTrialPhone = await app.request('/api/public/register', {
+    method: 'POST',
+    body: { gym_name: 'Missing Phone Trial', owner_name: 'Owner', username: 'missing-phone-trial',
+      password: 'TrialOwner123!', platform_plan_id: trialPlanForValidation.id, language: 'en' }
+  });
+  assert.equal(missingTrialPhone.status, 400);
+  const invalidPaidPhone = await app.request('/api/public/register', {
+    method: 'POST',
+    body: { gym_name: 'Invalid Phone Paid', owner_name: 'Owner', username: 'invalid-phone-paid',
+      password: 'PaidOwner123!', owner_phone: 'abc', platform_plan_id: 'starter-staff', language: 'en' }
+  });
+  assert.equal(invalidPaidPhone.status, 400);
   const settings = await app.request('/api/admin/settings', {
     method: 'PATCH', token: admin, body: {
       trial_days: 10, trial_unlocks_all: true, whatsapp_contact: '01042475134',
@@ -1581,7 +1595,7 @@ test('public registration provisions trials and returns a paid WhatsApp handoff'
   const trial = await app.request('/api/public/register', {
     method: 'POST', body: {
       gym_name: 'Trial Gym', owner_name: 'Trial Owner', username: 'trial-owner',
-      password: 'TrialOwner123!', platform_plan_id: trialPlan.id, language: 'en'
+      password: 'TrialOwner123!', owner_phone: '+201012345678', platform_plan_id: trialPlan.id, language: 'en'
     }
   });
   assert.equal(trial.status, 201);
@@ -1593,7 +1607,7 @@ test('public registration provisions trials and returns a paid WhatsApp handoff'
   const paid = await app.request('/api/public/register', {
     method: 'POST', body: {
       gym_name: 'Paid Gym', owner_name: 'Paid Owner', username: 'paid-owner',
-      password: 'PaidOwner123!', platform_plan_id: 'starter-staff', language: 'en'
+      password: 'PaidOwner123!', owner_phone: '+201098765432', platform_plan_id: 'starter-staff', language: 'en'
     }
   });
   assert.equal(paid.status, 201);
@@ -1604,10 +1618,13 @@ test('public registration provisions trials and returns a paid WhatsApp handoff'
   assert.match(handoff.searchParams.get('text'), /paid-owner/);
   assert.match(handoff.searchParams.get('text'), /PaidOwner123!/);
   assert.match(handoff.searchParams.get('text'), /Starter Staff & Payroll/);
+  assert.match(handoff.searchParams.get('text'), /201098765432/);
   assert.equal(paid.data.messenger_url, 'https://m.me/wepsolution');
   assert.equal(app.db.prepare(`SELECT status FROM signup_orders WHERE owner_username = ?`)
     .get('paid-owner').status, 'pending');
   assert.equal(app.db.prepare(`SELECT status FROM gyms WHERE name = ?`).get('Paid Gym').status, 'suspended');
+  assert.equal(app.db.prepare(`SELECT owner_phone FROM gyms WHERE name = ?`).get('Trial Gym').owner_phone, '+201012345678');
+  assert.equal(app.db.prepare(`SELECT phone FROM users WHERE username = ?`).get('trial-owner').phone, '+201012345678');
 });
 
 test('expired subscriptions preserve reads, block every mutation, and return renewal details', async (t) => {
@@ -1632,4 +1649,40 @@ test('expired subscriptions preserve reads, block every mutation, and return ren
     assert.equal(response.data.whatsapp_url, 'https://wa.me/201042475134');
     assert.match(response.data.error, /wep solution/);
   }
+});
+
+test('starter-staff is protected and ordinary plans delete after reassignment', async (t) => {
+  const app = await fixture(t);
+  const admin = await app.login('admin', 'Admin123!');
+  app.db.prepare("UPDATE gyms SET platform_plan_id = 'starter-staff' WHERE id = 'demo-gym'").run();
+  const protectedStarter = await app.request('/api/admin/platform-plans/starter-staff', {
+    method: 'DELETE', token: admin
+  });
+  assert.equal(protectedStarter.status, 409);
+  assert.match(protectedStarter.data.error, /محمي/);
+
+  app.db.prepare("UPDATE gyms SET platform_plan_id = 'growth' WHERE id = 'demo-gym'").run();
+  const growthBlocked = await app.request('/api/admin/platform-plans/growth', {
+    method: 'DELETE', token: admin
+  });
+  assert.equal(growthBlocked.status, 409);
+  app.db.prepare("UPDATE gyms SET platform_plan_id = 'scale' WHERE id = 'demo-gym'").run();
+  const deletedGrowth = await app.request('/api/admin/platform-plans/growth', {
+    method: 'DELETE', token: admin
+  });
+  assert.equal(deletedGrowth.status, 200);
+  assert.equal(app.db.prepare('SELECT 1 FROM platform_plans WHERE id = ?').get('growth'), undefined);
+});
+
+test('super admin gym deletion cascades tenant-scoped records', async (t) => {
+  const app = await fixture(t);
+  const admin = await app.login('admin', 'Admin123!');
+  const response = await app.request('/api/admin/gyms/demo-gym', {
+    method: 'DELETE', token: admin
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.data.deleted, true);
+  assert.equal(app.db.prepare('SELECT 1 FROM gyms WHERE id = ?').get('demo-gym'), undefined);
+  assert.equal(app.db.prepare('SELECT 1 FROM users WHERE gym_id = ?').get('demo-gym'), undefined);
+  assert.equal(app.db.prepare('SELECT 1 FROM plans WHERE gym_id = ?').get('demo-gym'), undefined);
 });

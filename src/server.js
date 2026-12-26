@@ -58,6 +58,18 @@ function requiredText(value, label, maxLength = 200) {
   return value.trim();
 }
 
+function requiredPhone(value, language = 'ar') {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    fail(400, language === 'en' ? 'Owner phone number is required' : 'رقم هاتف صاحب الجيم مطلوب');
+  }
+  validPhone(value);
+  const digitCount = value.replace(/\D/g, '').length;
+  if (digitCount < 7 || digitCount > 15) {
+    fail(400, language === 'en' ? 'Invalid owner phone number' : 'رقم هاتف صاحب الجيم غير صحيح');
+  }
+  return value.trim();
+}
+
 function positiveNumber(value, label, allowZero = false) {
   const number = Number(value);
   if (!Number.isFinite(number) || (allowZero ? number < 0 : number <= 0)) {
@@ -1024,6 +1036,7 @@ export function createApp(options = {}) {
     if (method === 'POST' && pathname === '/api/public/register') {
       const gymName = requiredText(body.gym_name, 'اسم الجيم');
       const ownerName = requiredText(body.owner_name || gymName, 'اسم صاحب الجيم');
+      const ownerPhone = requiredPhone(body.owner_phone ?? body.phone, body.language);
       const { username, password } = validateCredentials(body);
       if (password.length < 8) fail(400, 'يجب أن تتكون كلمة المرور من ٨ أحرف على الأقل');
       const plan = db.prepare(`SELECT * FROM platform_plans WHERE id = ? AND status = 'active'`)
@@ -1049,20 +1062,25 @@ export function createApp(options = {}) {
         .replaceAll('{gym_name}', gymName)
         .replaceAll('{plan_name}', plan.name)
         .replaceAll('{username}', username)
-       .replaceAll('{password}', password);
-      const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(message)}`;
+       .replaceAll('{password}', password)
+       .replaceAll('{owner_phone}', ownerPhone);
+      const phoneLine = body.language === 'en'
+        ? `Owner phone: ${ownerPhone}`
+        : `هاتف صاحب الجيم: ${ownerPhone}`;
+      const finalMessage = `${message}\n${phoneLine}`;
+      const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(finalMessage)}`;
       const messengerUrl = settings.messenger_fallback_url || null;
       runTransaction(db, () => {
         db.prepare(`INSERT INTO gyms (id, name, status, subscription_start, billing_cycle,
           subscription_price, renewal_date, max_members, qr_token, platform_plan_id, is_trial, trial_end,
-          platform_plan_features)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          platform_plan_features, owner_phone)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(gymId, gymName, trial ? 'active' : 'suspended', today,
             plan.billing_cycle, plan.price, renewal, plan.max_active_members ?? 0,
-           randomBytes(32).toString('base64url'), plan.id, trial ? 1 : 0, trial ? renewal : null, plan.features);
-        db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, role)
-          VALUES (?, ?, ?, ?, ?, 'owner')`)
-          .run(ownerId, gymId, username, hashPassword(password), ownerName);
+           randomBytes(32).toString('base64url'), plan.id, trial ? 1 : 0, trial ? renewal : null, plan.features, ownerPhone);
+        db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, phone, role)
+          VALUES (?, ?, ?, ?, ?, ?, 'owner')`)
+          .run(ownerId, gymId, username, hashPassword(password), ownerName, ownerPhone);
         if (!trial) {
           db.prepare(`INSERT INTO signup_orders (id, gym_id, platform_plan_id, owner_username)
             VALUES (?, ?, ?, ?)`).run(id(), gymId, plan.id, username);
@@ -1170,9 +1188,54 @@ export function createApp(options = {}) {
     if (method === 'DELETE' && platformPlanEdit) {
       requireRole(user, ['super_admin']);
       const planId = decodeURIComponent(platformPlanEdit[1]);
-      const inUse = db.prepare('SELECT 1 FROM gyms WHERE platform_plan_id = ? LIMIT 1').get(planId);
-      if (inUse) fail(409, 'لا يمكن حذف خطة مرتبطة بجيمات');
-      db.prepare('DELETE FROM platform_plans WHERE id = ?').run(planId);
+      const plan = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
+      if (!plan) fail(404, 'خطة المنصة غير موجودة');
+      if (plan.is_trial === 1 || planId === 'free-trial' || planId === 'starter-staff') {
+        fail(409, 'هذه الخطة محمية ومستخدمة افتراضيًا بواسطة النظام ولا يمكن حذفها');
+      }
+
+      const quoteIdentifier = (value) => `"${String(value).replaceAll('"', '""')}"`;
+      const references = [];
+      const gymReferenceCount = db.prepare(
+        'SELECT COUNT(*) AS count FROM gyms WHERE platform_plan_id = ?'
+      ).get(planId)?.count || 0;
+      if (gymReferenceCount > 0) references.push(`gyms.platform_plan_id (${gymReferenceCount})`);
+      const tables = db.prepare(`
+        SELECT name FROM sqlite_schema
+        WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+      `).all();
+      for (const { name: tableName } of tables) {
+        if (tableName === 'gyms') continue;
+        const foreignKeys = db.prepare(`PRAGMA foreign_key_list(${quoteIdentifier(tableName)})`).all();
+        for (const foreignKey of foreignKeys) {
+          if (foreignKey.table !== 'platform_plans' || foreignKey.to !== 'id') continue;
+          const fromColumn = foreignKey.from;
+          if (!fromColumn) continue;
+          const count = db.prepare(
+            `SELECT COUNT(*) AS count FROM ${quoteIdentifier(tableName)}
+             WHERE ${quoteIdentifier(fromColumn)} = ?`
+          ).get(planId)?.count || 0;
+          if (count > 0) references.push(`${tableName}.${fromColumn} (${count})`);
+        }
+      }
+      const settingReference = db.prepare(
+        `SELECT key FROM platform_settings
+         WHERE value = ? OR value LIKE '%' || ? || '%' LIMIT 1`
+      ).get(planId, planId);
+      if (settingReference) references.push(`platform_settings.${settingReference.key}`);
+      if (references.length > 0) {
+        fail(409, `لا يمكن حذف الخطة لوجود سجلات أو إعدادات تشير إليها: ${references.join('، ')}`);
+      }
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        db.prepare('DELETE FROM platform_plans WHERE id = ?').run(planId);
+        db.exec('COMMIT');
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {}
+        fail(409, `لا يمكن حذف الخطة لقيود مرتبطة بها: ${error instanceof Error ? error.message : 'SQLite constraint violation'}`);
+      }
       return sendJson(response, 200, { ok: true });
     }
     if (method === 'PATCH' && platformPlanEdit) {
@@ -1333,6 +1396,34 @@ export function createApp(options = {}) {
     }
 
     const gymEdit = pathname.match(/^\/api\/admin\/gyms\/([^/]+)$/);
+    if (method === 'DELETE' && gymEdit) {
+      requireRole(user, ['super_admin']);
+      const gymId = decodeURIComponent(gymEdit[1]);
+      const gym = db.prepare('SELECT id, name FROM gyms WHERE id = ?').get(gymId);
+      if (!gym) fail(404, 'الجيم غير موجود');
+      const gymTables = db.prepare(`
+        SELECT name FROM sqlite_schema
+        WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+      `).all().map((row) => row.name).filter((tableName) => {
+        const identifier = tableName.replaceAll('"', '""');
+        return db.prepare(`PRAGMA table_info("${identifier}")`).all()
+          .some((column) => column.name === 'gym_id');
+      });
+      if (!gymTables.includes('gyms')) gymTables.push('gyms');
+      db.exec('PRAGMA foreign_keys = OFF');
+      try {
+        runTransaction(db, () => {
+          for (const tableName of gymTables) {
+            const identifier = tableName.replaceAll('"', '""');
+            if (tableName === 'gyms') db.prepare('DELETE FROM gyms WHERE id = ?').run(gymId);
+            else db.prepare(`DELETE FROM "${identifier}" WHERE gym_id = ?`).run(gymId);
+          }
+        });
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+      return sendJson(response, 200, { deleted: true, gym_id: gymId, name: gym.name });
+    }
     if (method === 'PATCH' && gymEdit) {
       requireRole(user, ['super_admin']);
       const gymId = decodeURIComponent(gymEdit[1]);

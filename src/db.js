@@ -39,6 +39,7 @@ export function createDatabase(
     CREATE TABLE IF NOT EXISTS gyms (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      owner_phone TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
       subscription_start TEXT NOT NULL,
       billing_cycle TEXT NOT NULL CHECK (billing_cycle IN ('monthly', 'annual')),
@@ -625,6 +626,7 @@ export function createDatabase(
   const planColumns = db.prepare('PRAGMA table_info(plans)').all();
   const gymColumns = db.prepare('PRAGMA table_info(gyms)').all();
   for (const [column, definition] of [
+    ['owner_phone', "TEXT NOT NULL DEFAULT ''"],
     ['platform_plan_id', 'TEXT'],
     ['is_trial', 'INTEGER NOT NULL DEFAULT 0'],
     ['trial_end', 'TEXT'],
