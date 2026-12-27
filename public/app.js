@@ -45,6 +45,8 @@ let restTimer = null;
 let qrScanner = null;
 let scanActive = false;
 let pendingReceipt = null;
+let publicPlans = [];
+let publicBillingCycle = "monthly";
 const paymentReceiptObjectUrls = [];
 
 const token = () => localStorage.getItem("gym_token");
@@ -175,31 +177,63 @@ const featureLabels = {
 };
 
 function publicPlanCards(plans) {
-  return plans.map((plan) => `<article class="plan-card${plan.is_trial ? " featured" : ""}">
-    ${plan.is_trial ? `<span class="plan-ribbon">${localeText("تجربة مجانية", language)}</span>` : ""}
-    <span class="eyebrow">${esc(plan.name)}</span><h3>${plan.is_trial ?
-      localeText("ابدأ تجربتك الآن", language) : localeText("خطة مرنة لناديك", language)}</h3>
-    <div class="plan-quota"><strong>${plan.max_active_members === null ?
-      localeText("سعة مخصصة", language) : number(plan.max_active_members)}</strong>
-      ${localeText("الأعضاء النشطون", language)}</div>
-    <p class="plan-price">${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}
-      · ${plan.is_trial ? `${number(plan.duration_days)} ${localeText("يوم", language)}` :
-        localeText(plan.billing_cycle, language)}</p>
-    <ul>${Object.entries(plan.features).filter(([, enabled]) => enabled)
-      .map(([key]) => `<li>${localeText(featureLabels[key] || key, language)}</li>`).join("")}</ul>
-    <button class="button${plan.is_trial ? "" : " secondary"}" data-open-onboarding
-      data-select-plan="${esc(plan.id)}">${localeText("سجّل ناديك", language)}</button></article>`).join("");
+  return plans.map((plan) => {
+    const planName = localized(plan, "name") || plan.name;
+    const recordsAndPayroll = plan.features.member_records_and_billing || plan.features.payroll_leaves_advances_deductions;
+    const accounts = plan.features.trainer_accounts || plan.features.member_accounts;
+    return `<article class="plan-card${plan.featured || plan.is_trial ? " featured" : ""}">
+      ${plan.is_trial ? `<span class="plan-ribbon">${localeText("تجربة مجانية", language)}</span>` :
+        plan.featured ? `<span class="plan-ribbon">${localeText("الأكثر اختيارًا", language)}</span>` : ""}
+      <span class="eyebrow">${esc(planName)}</span>
+      <h3>${plan.is_trial ? localeText("ابدأ تجربتك الآن", language) : localeText("خطة مرنة لناديك", language)}</h3>
+      <div class="plan-quota"><strong>${plan.max_active_members === null ?
+        localeText("سعة مخصصة", language) : number(plan.max_active_members)}</strong>
+        ${localeText("الأعضاء النشطون", language)}</div>
+      <p class="plan-price">${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}
+        <span>/ ${number(plan.duration_days)} ${localeText("يوم", language)}</span></p>
+      <ul class="plan-capabilities">
+        <li>${localeText("السجلات والرواتب", language)}: ${recordsAndPayroll ? localeText("متاح", language) : localeText("غير متاح", language)}</li>
+        <li>${localeText("حسابات المدربين والأعضاء", language)}: ${accounts ? localeText("متاح", language) : localeText("غير متاح", language)}</li>
+        <li>${localeText("حصة الأعضاء النشطين", language)}: ${plan.max_active_members === null ? localeText("مخصصة", language) : number(plan.max_active_members)}</li>
+      </ul>
+      <button class="button${plan.is_trial ? "" : " secondary"}" data-open-onboarding
+        data-select-plan="${esc(plan.id)}">${localeText("سجّل ناديك", language)}</button></article>`;
+  }).join("");
 }
 
-async function loadPublicPlanChoices(selectedId) {
-  const { plans } = await api("/api/public/plans");
-  const select = document.querySelector("#signup-plan");
-  if (select) {
-    select.innerHTML = plans.map((plan) => `<option value="${esc(plan.id)}" ${plan.id === selectedId ? "selected" : ""}>
-      ${esc(plan.name)} — ${plan.is_trial ? localeText("تجربة مجانية", language) : money(plan.price)}</option>`).join("");
+function renderPublicPlans() {
+  const trials = publicPlans.filter((plan) => plan.is_trial);
+  const trialGrid = document.querySelector("[data-trial-plans]");
+  if (trialGrid) {
+    trialGrid.innerHTML = publicPlanCards(trials);
+    trialGrid.hidden = trials.length === 0;
   }
+
+  const monthlyCount = publicPlans.filter((plan) => !plan.is_trial && plan.billing_cycle === "monthly").length;
+  const annualCount = publicPlans.filter((plan) => !plan.is_trial && (plan.billing_cycle === "annual" || plan.billing_cycle === "yearly")).length;
+  document.querySelectorAll("[data-billing-cycle]").forEach((button) => {
+    const count = button.dataset.billingCycle === "monthly" ? monthlyCount : annualCount;
+    button.hidden = count === 0;
+  });
+  if (publicBillingCycle === "monthly" && monthlyCount === 0 && annualCount > 0) publicBillingCycle = "annual";
+  if (publicBillingCycle === "annual" && annualCount === 0 && monthlyCount > 0) publicBillingCycle = "monthly";
+
+  document.querySelectorAll("[data-billing-cycle]").forEach((button) => {
+    const active = button.dataset.billingCycle === publicBillingCycle;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+  const cyclePlans = publicPlans.filter((plan) => !plan.is_trial &&
+    (plan.billing_cycle === publicBillingCycle || (publicBillingCycle === "annual" && plan.billing_cycle === "yearly")));
   const cards = document.querySelector("[data-public-plans]");
-  if (cards) cards.innerHTML = publicPlanCards(plans);
+  if (cards) {
+    cards.innerHTML = cyclePlans.length ? publicPlanCards(cyclePlans) :
+      `<div class="empty billing-empty">${esc(localeText("لا توجد خطط متاحة في دورة الفوترة هذه", language))}</div>`;
+  }
+  bindPublicPlanButtons();
+}
+
+function bindPublicPlanButtons() {
   document.querySelectorAll("[data-open-onboarding]").forEach((button) => {
     if (button.dataset.signupBound === "true") return;
     button.dataset.signupBound = "true";
@@ -212,6 +246,17 @@ async function loadPublicPlanChoices(selectedId) {
       }
     });
   });
+}
+
+async function loadPublicPlanChoices(selectedId) {
+  const { plans } = await api("/api/public/plans");
+  publicPlans = plans;
+  const select = document.querySelector("#signup-plan");
+  if (select) {
+    select.innerHTML = plans.map((plan) => `<option value="${esc(plan.id)}" ${plan.id === selectedId ? "selected" : ""}>
+      ${esc(plan.name)} — ${plan.is_trial ? localeText("تجربة مجانية", language) : money(plan.price)}</option>`).join("");
+  }
+  renderPublicPlans();
 }
 
 window.addEventListener("storage", (event) => {
@@ -228,12 +273,13 @@ function loginScreen() {
         <nav class="landing-links" aria-label="روابط الصفحة">
           <a href="#landing-features">${localeText("المزايا", language)}</a>
           <a href="#landing-playlist">${localeText("دليل المزايا", language)}</a>
-          <a href="#landing-plans">${localeText("الباقات", language)}</a>
+          <a href="#plans">${localeText("الباقات", language)}</a>
           <a class="landing-video-link" href="${esc(YOUTUBE_PLAYLIST_URL)}" target="_blank" rel="noopener noreferrer">
             ${localeText("فيديوهات البرنامج", language)} <span aria-hidden="true">↗</span></a>
         </nav>
         <div class="landing-tools">${themeButton()}${languageButton()}
-          <button type="button" class="button" data-open-login>${ar.login}</button></div>
+          <button type="button" class="button secondary" data-open-login>${localeText("تسجيل الدخول", language)}</button>
+          <button type="button" class="button landing-primary" data-create-account>${localeText("إنشاء حساب", language)}</button></div>
       </header>
       <section class="landing-hero" id="landing-home">
         <div class="landing-copy">
@@ -292,9 +338,14 @@ function loginScreen() {
           </div>
         </a>
       </section>
-      <section class="landing-plans" id="landing-plans">
+      <section class="landing-plans" id="plans">
         <div class="section-intro"><span class="eyebrow">باقات المنصة</span><h2>ابدأ بحجمك. <em>وتوسّع براحتك.</em></h2>
           <p>سعات قابلة للتهيئة، مع فوترة شهرية أو سنوية. تواصل مع فريق المنصة لتحديد السعر والتجهيز.</p></div>
+        <div class="billing-toggle" role="tablist" aria-label="${esc(localeText("دورة الفوترة", language))}">
+          <button type="button" role="tab" data-billing-cycle="monthly">${localeText("شهري", language)}</button>
+          <button type="button" role="tab" data-billing-cycle="annual">${localeText("سنوي", language)}</button>
+        </div>
+        <div class="trial-plan-grid" data-trial-plans></div>
         <div class="plan-grid" data-public-plans><div class="empty">${localeText("جارٍ تحميل الخطط...", language)}</div></div>
         <p class="billing-note" data-billing-copy>${localeText("اختر خطتك وابدأ التسجيل مباشرة", language)}</p>
       </section>
@@ -335,6 +386,13 @@ function loginScreen() {
   bindThemeButton();
   document.querySelectorAll("[data-open-login]").forEach((button) => button.addEventListener("click", () => {
     document.querySelector("#login-modal")?.showModal();
+  }));
+  document.querySelector("[data-create-account]")?.addEventListener("click", () => {
+    document.querySelector("#plans")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  document.querySelectorAll("[data-billing-cycle]").forEach((button) => button.addEventListener("click", () => {
+    publicBillingCycle = button.dataset.billingCycle === "annual" ? "annual" : "monthly";
+    renderPublicPlans();
   }));
   loadPublicPlanChoices().catch((error) => toast(error.message, true));
   document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => {
