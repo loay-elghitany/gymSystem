@@ -179,26 +179,123 @@ const featureLabels = {
 function publicPlanCards(plans) {
   return plans.map((plan) => {
     const planName = localized(plan, "name") || plan.name;
-    const recordsAndPayroll = plan.features.member_records_and_billing || plan.features.payroll_leaves_advances_deductions;
-    const accounts = plan.features.trainer_accounts || plan.features.member_accounts;
-    return `<article class="plan-card${plan.featured || plan.is_trial ? " featured" : ""}">
-      ${plan.is_trial ? `<span class="plan-ribbon">${localeText("تجربة مجانية", language)}</span>` :
-        plan.featured ? `<span class="plan-ribbon">${localeText("الأكثر اختيارًا", language)}</span>` : ""}
-      <span class="eyebrow">${esc(planName)}</span>
-      <h3>${plan.is_trial ? localeText("ابدأ تجربتك الآن", language) : localeText("خطة مرنة لناديك", language)}</h3>
-      <div class="plan-quota"><strong>${plan.max_active_members === null ?
-        localeText("سعة مخصصة", language) : number(plan.max_active_members)}</strong>
-        ${localeText("الأعضاء النشطون", language)}</div>
-      <p class="plan-price">${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}
-        <span>/ ${number(plan.duration_days)} ${localeText("يوم", language)}</span></p>
-      <ul class="plan-capabilities">
-        <li>${localeText("السجلات والرواتب", language)}: ${recordsAndPayroll ? localeText("متاح", language) : localeText("غير متاح", language)}</li>
-        <li>${localeText("حسابات المدربين والأعضاء", language)}: ${accounts ? localeText("متاح", language) : localeText("غير متاح", language)}</li>
-        <li>${localeText("حصة الأعضاء النشطين", language)}: ${plan.max_active_members === null ? localeText("مخصصة", language) : number(plan.max_active_members)}</li>
-      </ul>
-      <button class="button${plan.is_trial ? "" : " secondary"}" data-open-onboarding
-        data-select-plan="${esc(plan.id)}">${localeText("سجّل ناديك", language)}</button></article>`;
+    const features = plan.features || {};
+    const summaries = {
+      "free-trial": "ملخص التجربة المجانية",
+      "starter-staff": "ملخص التشغيل والموظفين",
+      growth: "ملخص خطة النمو",
+      scale: "ملخص خطة التوسع"
+    };
+    const summary = localeText(summaries[plan.id] || "ملخص خطة مخصصة", language);
+    const highlights = [];
+    if (features.staff_management || features.payroll_leaves_advances_deductions) highlights.push(localeText("الموظفون والرواتب", language));
+    if (features.member_records_and_billing) highlights.push(localeText("سجلات الأعضاء والاشتراكات", language));
+    if (features.trainer_accounts || features.member_accounts) highlights.push(localeText("الحسابات والبوابات", language));
+    if (features.qr_attendance) highlights.push(localeText("الحضور عبر QR", language));
+    if (features.store_pos || features.suppliers) highlights.push(localeText("المتجر والموردون", language));
+    if (features.workout_nutrition) highlights.push(localeText("التمارين والتغذية", language));
+    if (features.financial_reports) highlights.push(localeText("التقارير المالية", language));
+    const period = plan.is_trial ? localeText("7 أيام مجانية", language) :
+      plan.billing_cycle === "annual" || plan.billing_cycle === "yearly" ? localeText("سنوي", language) : localeText("شهري", language);
+    const badge = plan.is_trial ? localeText("تجربة مجانية", language) :
+      plan.featured ? localeText("الأكثر اختيارًا", language) : "";
+    return `<article class="plan-card${plan.featured || plan.is_trial ? " featured" : ""}" data-plan-id="${esc(plan.id)}" tabindex="0" role="button" aria-label="${esc(localeText("تفاصيل الخطة", language))}: ${esc(planName)}">
+      <div class="plan-card-top">
+        <h3>${esc(planName)}</h3>
+        ${badge ? `<span class="plan-badge">${esc(badge)}</span>` : ""}
+      </div>
+      <div class="plan-price">${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}
+        <span>${esc(period)}</span></div>
+      <p class="plan-summary">${esc(summary)}</p>
+      <ul class="plan-capabilities">${highlights.slice(0, 5).map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
+      <div class="plan-actions">
+        <button type="button" class="button secondary" data-plan-details="${esc(plan.id)}">${localeText("التفاصيل", language)}</button>
+        <button type="button" class="button" data-open-onboarding data-select-plan="${esc(plan.id)}">${localeText("اختيار الباقة", language)}</button>
+      </div>
+    </article>`;
   }).join("");
+}
+
+function planCapability(enabled, includedText = "متاح", excludedText = "غير متاح") {
+  return enabled ? localeText(includedText, language) : localeText(excludedText, language);
+}
+
+function openPlanDetails(planId) {
+  const plan = publicPlans.find((item) => item.id === planId);
+  if (!plan) return;
+  const dialog = document.querySelector("#plan-details-modal");
+  const content = document.querySelector("#plan-details-content");
+  if (!dialog || !content) return;
+  const features = plan.features || {};
+  const planName = localized(plan, "name") || plan.name;
+  const cycle = plan.is_trial ? localeText("7 أيام مجانية", language) :
+    plan.billing_cycle === "annual" || plan.billing_cycle === "yearly" ? localeText("سنوي", language) : localeText("شهري", language);
+  const quota = plan.max_active_members === null ? localeText("سعة مخصصة", language) : number(plan.max_active_members);
+  const staffEnabled = Boolean(features.staff_management || features.payroll_leaves_advances_deductions);
+  const memberEnabled = Boolean(features.member_records_and_billing);
+  content.innerHTML = `
+    <button type="button" class="dialog-close" data-close-plan-details aria-label="${esc(localeText("إغلاق", language))}">×</button>
+    <span class="eyebrow">${esc(localeText("تفاصيل الخطة", language))}</span>
+    <h2 id="plan-details-title">${esc(planName)}</h2>
+    <div class="plan-detail-meta">
+      <div><span>${esc(localeText("السعر", language))}</span><strong>${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}</strong></div>
+      <div><span>${esc(localeText("دورة الفوترة", language))}</span><strong>${esc(cycle)}</strong></div>
+      <div><span>${esc(localeText("مدة التجربة", language))}</span><strong>${plan.is_trial ? `${number(plan.duration_days)} ${localeText("يوم", language)}` : "—"}</strong></div>
+      <div><span>${esc(localeText("حد الأعضاء النشطين", language))}</span><strong>${esc(quota)}</strong></div>
+    </div>
+    <div class="plan-detail-section">
+      <h3>${esc(localeText("الموظفون والرواتب", language))}</h3>
+      <p>${staffEnabled ? esc(localeText("staff_payroll_included", language)) : esc(localeText("staff_payroll_excluded", language))}</p>
+      <span class="capability-status ${staffEnabled ? "included" : "excluded"}">${esc(planCapability(staffEnabled))}</span>
+    </div>
+    <div class="plan-detail-section">
+      <h3>${esc(localeText("الأعضاء والاشتراكات", language))}</h3>
+      <p>${memberEnabled ? esc(localeText("members_billing_included", language)) : esc(localeText("members_billing_excluded", language))}</p>
+      <span class="capability-status ${memberEnabled ? "included" : "excluded"}">${esc(planCapability(memberEnabled))}</span>
+    </div>
+    <div class="plan-detail-section">
+      <h3>${esc(localeText("حسابات المدربين والمتدربين", language))}</h3>
+      <p>${esc(localeText("portal_trainer", language))}: <strong>${esc(planCapability(Boolean(features.trainer_accounts)))}</strong></p>
+      <p>${esc(localeText("portal_member", language))}: <strong>${esc(planCapability(Boolean(features.member_accounts)))}</strong></p>
+    </div>
+    <div class="plan-detail-section">
+      <h3>${esc(localeText("العمليات والإضافات", language))}</h3>
+      <div class="plan-detail-capabilities">
+        ${[
+          ["QR_ATTENDANCE", "qr_attendance"],
+          ["STORE_POS", "store_pos"],
+          ["SUPPLIERS", "suppliers"],
+          ["EXPENSES", "expenses"],
+          ["WORKOUT_NUTRITION", "workout_nutrition"],
+          ["COMPLAINTS", "complaints"],
+          ["FINANCIAL_REPORTS", "financial_reports"]
+        ].map(([label, feature]) => `<p><span>${esc(localeText(label, language))}</span><strong>${esc(planCapability(Boolean(features[feature])))}</strong></p>`).join("")}
+      </div>
+    </div>
+    <div class="plan-detail-actions">
+      <button type="button" class="button secondary" data-close-plan-details>${esc(localeText("إغلاق", language))}</button>
+      <button type="button" class="button" data-continue-plan="${esc(plan.id)}">${esc(localeText("المتابعة بهذه الخطة", language))}</button>
+    </div>`;
+  content.querySelectorAll("[data-close-plan-details]").forEach((button) => button.addEventListener("click", () => dialog.close()));
+  content.querySelector("[data-continue-plan]")?.addEventListener("click", async () => {
+    dialog.close();
+    try {
+      await loadPublicPlanChoices(planId);
+      document.querySelector("#onboarding-modal")?.showModal();
+      requestAnimationFrame(() => {
+        const planSelect = document.querySelector("#signup-plan");
+        if (planSelect) {
+          planSelect.value = planId;
+          planSelect.scrollIntoView({ behavior: "smooth", block: "center" });
+          planSelect.focus();
+        }
+      });
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
 }
 
 function renderPublicPlans() {
@@ -246,6 +343,37 @@ function bindPublicPlanButtons() {
       }
     });
   });
+  document.querySelectorAll("[data-plan-details]").forEach((button) => {
+    if (button.dataset.detailsBound === "true") return;
+    button.dataset.detailsBound = "true";
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openPlanDetails(button.dataset.planDetails);
+    });
+  });
+  document.querySelectorAll(".plan-card").forEach((card) => {
+    if (card.dataset.cardDetailsBound === "true") return;
+    card.dataset.cardDetailsBound = "true";
+    const openFromCard = (event) => {
+      if (event.target.closest("button, a")) return;
+      openPlanDetails(card.dataset.planId);
+    };
+    card.addEventListener("click", openFromCard);
+    card.addEventListener("keydown", (event) => {
+      if (event.target.closest("button, a")) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openPlanDetails(card.dataset.planId);
+      }
+    });
+  });
+  const planDetailsDialog = document.querySelector("#plan-details-modal");
+  if (planDetailsDialog && planDetailsDialog.dataset.backdropBound !== "true") {
+    planDetailsDialog.dataset.backdropBound = "true";
+    planDetailsDialog.addEventListener("click", (event) => {
+      if (event.target === planDetailsDialog) planDetailsDialog.close();
+    });
+  }
 }
 
 async function loadPublicPlanChoices(selectedId) {
