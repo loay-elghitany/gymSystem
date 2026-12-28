@@ -47,6 +47,7 @@ let scanActive = false;
 let pendingReceipt = null;
 let publicPlans = [];
 let publicBillingCycle = "monthly";
+let publicPlatformSettings = null;
 const paymentReceiptObjectUrls = [];
 
 const token = () => localStorage.getItem("gym_token");
@@ -58,6 +59,20 @@ const featureLock = (feature) => `<div class="notice plan-lock" role="status">
     ${localeText("تواصل مع wep solution لترقية خطتك.", language)}</p>
   <a class="button secondary" href="${esc(currentRenewal?.whatsapp_url || "https://wa.me/201042475134")}" target="_blank" rel="noopener noreferrer">
     ${localeText("تواصل عبر واتساب", language)}</a></div>`;
+
+function activePlanOffer(plan) {
+  const base = Number(plan.price);
+  const offer = plan.offer_price === null || plan.offer_price === undefined ? null : Number(plan.offer_price);
+  return Number.isFinite(offer) && offer >= 0 && offer < base ? offer : null;
+}
+
+function planPriceMarkup(plan) {
+  if (plan.is_trial) return localeText("مجانًا", language);
+  const offer = activePlanOffer(plan);
+  if (offer === null) return money(plan.price);
+  return `<span class="plan-original-price">${money(plan.price)}</span><strong class="plan-effective-price">${money(offer)}</strong>
+  <span class="plan-offer-badge">${esc(localeText("عرض خاص", language))}</span>`;
+}
 const localized = (item, key) => item?.[`${key}_${language}`] || item?.[key] || "";
 document.documentElement.dataset.theme = theme;
 document.querySelector("#theme-color")?.setAttribute("content", theme === "dark" ? "#101820" : "#f3f6fa");
@@ -204,7 +219,7 @@ function publicPlanCards(plans) {
         <h3>${esc(planName)}</h3>
         ${badge ? `<span class="plan-badge">${esc(badge)}</span>` : ""}
       </div>
-      <div class="plan-price">${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}
+      <div class="plan-price">${planPriceMarkup(plan)}
         <span>${esc(period)}</span></div>
       <p class="plan-summary">${esc(summary)}</p>
       <ul class="plan-capabilities">${highlights.slice(0, 5).map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
@@ -238,7 +253,7 @@ function openPlanDetails(planId) {
     <span class="eyebrow">${esc(localeText("تفاصيل الخطة", language))}</span>
     <h2 id="plan-details-title">${esc(planName)}</h2>
     <div class="plan-detail-meta">
-      <div><span>${esc(localeText("السعر", language))}</span><strong>${plan.is_trial ? localeText("مجانًا", language) : money(plan.price)}</strong></div>
+      <div><span>${esc(localeText("السعر", language))}</span><strong>${planPriceMarkup(plan)}</strong></div>
       <div><span>${esc(localeText("دورة الفوترة", language))}</span><strong>${esc(cycle)}</strong></div>
       <div><span>${esc(localeText("مدة التجربة", language))}</span><strong>${plan.is_trial ? `${number(plan.duration_days)} ${localeText("يوم", language)}` : "—"}</strong></div>
       <div><span>${esc(localeText("حد الأعضاء النشطين", language))}</span><strong>${esc(quota)}</strong></div>
@@ -377,14 +392,34 @@ function bindPublicPlanButtons() {
 }
 
 async function loadPublicPlanChoices(selectedId) {
-  const { plans } = await api("/api/public/plans");
+  const { plans, settings } = await api("/api/public/plans");
   publicPlans = plans;
+  publicPlatformSettings = settings;
+  renderFloatingWhatsApp();
   const select = document.querySelector("#signup-plan");
   if (select) {
     select.innerHTML = plans.map((plan) => `<option value="${esc(plan.id)}" ${plan.id === selectedId ? "selected" : ""}>
-      ${esc(plan.name)} — ${plan.is_trial ? localeText("تجربة مجانية", language) : money(plan.price)}</option>`).join("");
+      ${esc(plan.name)} — ${plan.is_trial ? localeText("تجربة مجانية", language) : money(activePlanOffer(plan) ?? plan.price)}</option>`).join("");
   }
   renderPublicPlans();
+}
+
+function renderFloatingWhatsApp() {
+  document.querySelector(".floating-whatsapp")?.remove();
+  if (token()) return;
+  const configured = String(publicPlatformSettings?.whatsapp_contact || "01042475134").replace(/\D/g, "");
+  const whatsappNumber = configured.startsWith("0") ? `20${configured.slice(1)}` : configured;
+  const inquiry = language === "ar"
+    ? "مرحبًا، لدي استفسار عن منصة إدارة الجيم."
+    : "Hello, I have an inquiry about the gym management platform.";
+  const button = document.createElement("a");
+  button.className = "floating-whatsapp";
+  button.href = `https://wa.me/${whatsappNumber || "201042475134"}?text=${encodeURIComponent(inquiry)}`;
+  button.target = "_blank";
+  button.rel = "noopener noreferrer";
+  button.innerHTML = `<span class="floating-whatsapp-icon" aria-hidden="true">◉</span><span>${esc(localeText("تواصل معنا", language))}</span>`;
+  button.setAttribute("aria-label", localeText("تواصل معنا", language));
+  document.body.append(button);
 }
 
 window.addEventListener("storage", (event) => {
@@ -543,6 +578,7 @@ function loginScreen() {
     try {
       const result = await api("/api/auth/login", { method: "POST", body: form });
       localStorage.setItem("gym_token", result.token);
+      document.querySelector(".floating-whatsapp")?.remove();
       currentUser = result.user;
       currentCapabilities = result.capabilities || {};
       currentRenewal = result.renewal || null;
@@ -571,6 +607,7 @@ function loginScreen() {
       const result = await api("/api/public/register", { method: "POST", body: data });
       if (result.trial) {
         localStorage.setItem("gym_token", result.token);
+        document.querySelector(".floating-whatsapp")?.remove();
         currentUser = result.user;
         currentCapabilities = result.capabilities || {};
         currentRenewal = result.renewal;
@@ -1846,7 +1883,8 @@ async function renderAdmin() {
             <label class="field">${localeText("اسم الخطة", language)}<input name="name" required></label>
             <label class="field">${localeText("الاسم بالعربية", language)}<input name="name_ar"></label>
             <label class="field">${localeText("الاسم بالإنجليزية", language)}<input name="name_en"></label>
-            <label class="field">${localeText("السعر", language)}<input type="number" name="price" min="0" step="0.01" value="0" required></label>
+            <label class="field">${localeText("السعر الأساسي", language)}<input type="number" name="price" min="0" step="0.01" value="0" required></label>
+            <label class="field">${localeText("سعر العرض أو الخصم", language)}<input type="number" name="offer_price" min="0" step="0.01" value="" placeholder="${esc(localeText("اتركه فارغًا لإلغاء العرض", language))}"></label>
             <label class="field">${localeText("دورة الفوترة", language)}<select name="billing_cycle">
               <option value="monthly">${localeText("شهري", language)}</option><option value="annual">${localeText("سنوي", language)}</option></select></label>
             <label class="field">${localeText("المدة بالأيام", language)}<input type="number" name="duration_days" min="1" value="30" required></label>
@@ -1877,7 +1915,7 @@ async function renderAdmin() {
                   <span class="plan-chip ${portalsEnabled ? "" : "off"}">${localeText("بوابات المدرب والعضو", language)}</span>
                   <span class="plan-chip">${localeText("حصة الأعضاء النشطين", language)}: ${plan.max_active_members === null ? localeText("غير محدود", language) : number(plan.max_active_members)}</span>
                 </div></td>
-              <td>${money(plan.price)} / ${localeText(plan.billing_cycle, language)}</td>
+              <td>${activePlanOffer(plan) === null ? money(plan.price) : `<span class="plan-original-price">${money(plan.price)}</span> ${money(activePlanOffer(plan))} · ${esc(localeText("عرض خاص", language))}`} / ${localeText(plan.billing_cycle, language)}</td>
               <td>${number(plan.duration_days)} ${localeText("يوم", language)}</td>
               <td>${localeText(plan.status, language)}</td>
               <td><div class="plan-actions">
@@ -2580,6 +2618,7 @@ function bindForms() {
     const planId = data.id;
     delete data.id;
     data.price = Number(data.price);
+    data.offer_price = data.offer_price === "" ? null : Number(data.offer_price);
     data.duration_days = Number(data.duration_days);
     data.max_active_members = data.max_active_members === "" ? null : Number(data.max_active_members);
     data.is_trial = formData.has("is_trial");
@@ -2601,6 +2640,7 @@ function bindForms() {
       form.elements.namedItem("name_ar").value = plan.name_ar || "";
       form.elements.namedItem("name_en").value = plan.name_en || "";
       form.elements.namedItem("price").value = plan.price;
+      form.elements.namedItem("offer_price").value = plan.offer_price ?? "";
       form.elements.namedItem("billing_cycle").value = plan.billing_cycle;
       form.elements.namedItem("duration_days").value = plan.duration_days;
       form.elements.namedItem("max_active_members").value = plan.max_active_members ?? "";

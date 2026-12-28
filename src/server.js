@@ -78,6 +78,21 @@ function positiveNumber(value, label, allowZero = false) {
   return number;
 }
 
+function optionalOfferPrice(value, basePrice) {
+  if (value === undefined || value === null || value === '') return null;
+  const offerPrice = positiveNumber(value, 'سعر العرض', true);
+  if (offerPrice >= basePrice) fail(400, 'يجب أن يكون سعر العرض أقل من السعر الأساسي');
+  return roundMoney(offerPrice);
+}
+
+function effectivePlanPrice(plan) {
+  const basePrice = Number(plan.price);
+  const offerPrice = plan.offer_price === null || plan.offer_price === undefined
+    ? null : Number(plan.offer_price);
+  return offerPrice !== null && Number.isFinite(offerPrice) && offerPrice >= 0 && offerPrice < basePrice
+    ? offerPrice : basePrice;
+}
+
 function roundMoney(value) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -1016,7 +1031,7 @@ export function createApp(options = {}) {
 
     if (method === 'GET' && pathname === '/api/public/plans') {
       const settings = platformSettings(db);
-      const plans = db.prepare(`SELECT id, name, name_ar, name_en, price, billing_cycle, duration_days,
+      const plans = db.prepare(`SELECT id, name, name_ar, name_en, price, offer_price, billing_cycle, duration_days,
           max_active_members, is_trial, featured, sort_order, features
         FROM platform_plans WHERE status = 'active' ORDER BY sort_order, is_trial DESC, price, name`)
         .all().map((plan) => ({ ...plan, features: JSON.parse(plan.features) }));
@@ -1050,6 +1065,7 @@ export function createApp(options = {}) {
       const trial = plan.is_trial === 1;
       const duration = trial ? positiveInteger(settings.trial_days, 'مدة التجربة') : plan.duration_days;
       const renewal = addDays(today, duration);
+      const effectivePrice = effectivePlanPrice(plan);
       const gymId = id();
       const ownerId = id();
       const contact = (settings.whatsapp_contact || '01042475134').replace(/\D/g, '');
@@ -1067,7 +1083,10 @@ export function createApp(options = {}) {
       const phoneLine = body.language === 'en'
         ? `Owner phone: ${ownerPhone}`
         : `هاتف صاحب الجيم: ${ownerPhone}`;
-      const finalMessage = `${message}\n${phoneLine}`;
+      const priceLine = body.language === 'en'
+        ? `Effective plan price: ${effectivePrice}`
+        : `سعر الخطة الفعلي: ${effectivePrice}`;
+      const finalMessage = `${message}\n${phoneLine}\n${priceLine}`;
       const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(finalMessage)}`;
       const messengerUrl = settings.messenger_fallback_url || null;
       runTransaction(db, () => {
@@ -1076,7 +1095,7 @@ export function createApp(options = {}) {
           platform_plan_features, owner_phone)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(gymId, gymName, trial ? 'active' : 'suspended', today,
-            plan.billing_cycle, plan.price, renewal, plan.max_active_members ?? 0,
+            plan.billing_cycle, effectivePrice, renewal, plan.max_active_members ?? 0,
            randomBytes(32).toString('base64url'), plan.id, trial ? 1 : 0, trial ? renewal : null, plan.features, ownerPhone);
         db.prepare(`INSERT INTO users (id, gym_id, username, password_hash, name, phone, role)
           VALUES (?, ?, ?, ?, ?, ?, 'owner')`)
@@ -1152,6 +1171,7 @@ export function createApp(options = {}) {
       if (!['monthly', 'annual'].includes(billingCycle)) fail(400, 'دورة الفوترة غير صحيحة');
       const duration = positiveInteger(body.duration_days, 'مدة الخطة');
       const price = positiveNumber(body.price ?? 0, 'سعر الخطة', true);
+      const offerPrice = optionalOfferPrice(body.offer_price, price);
       const quota = body.max_active_members === '' || body.max_active_members === null ||
         body.max_active_members === undefined ? null :
         nonnegativeInteger(body.max_active_members, 'حد الأعضاء النشطين');
@@ -1168,10 +1188,10 @@ export function createApp(options = {}) {
       }
       const planId = id();
       db.prepare(`INSERT INTO platform_plans
-        (id, name, name_ar, name_en, price, billing_cycle, duration_days, max_active_members,
+        (id, name, name_ar, name_en, price, offer_price, billing_cycle, duration_days, max_active_members,
          is_trial, featured, sort_order, features)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(planId, name, nameAr, nameEn, price, billingCycle, duration, quota, body.is_trial ? 1 : 0,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(planId, name, nameAr, nameEn, price, offerPrice, billingCycle, duration, quota, body.is_trial ? 1 : 0,
           body.featured ? 1 : 0, nonnegativeInteger(body.sort_order ?? 0, 'ترتيب الخطة'),
           JSON.stringify(Object.fromEntries(platformFeatureKeys.map((key) => [key, features[key] === true]))));
       const plan = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
@@ -1258,6 +1278,9 @@ export function createApp(options = {}) {
       const nameAr = body.name_ar === undefined ? plan.name_ar || plan.name : requiredText(body.name_ar, 'اسم الخطة بالعربية');
       const nameEn = body.name_en === undefined ? plan.name_en || plan.name : requiredText(body.name_en, 'Plan English name');
       const price = body.price === undefined ? plan.price : positiveNumber(body.price, 'سعر الخطة', true);
+      const offerPrice = body.offer_price === undefined
+        ? plan.offer_price
+        : optionalOfferPrice(body.offer_price, price);
       const cycle = body.billing_cycle ?? plan.billing_cycle;
       const duration = body.duration_days === undefined ? plan.duration_days :
         positiveInteger(body.duration_days, 'مدة الخطة');
@@ -1271,9 +1294,9 @@ export function createApp(options = {}) {
       if (!['monthly', 'annual'].includes(cycle) || !['active', 'inactive'].includes(status)) {
         fail(400, 'دورة الفوترة أو حالة الخطة غير صحيحة');
       }
-      db.prepare(`UPDATE platform_plans SET name = ?, name_ar = ?, name_en = ?, price = ?, billing_cycle = ?, duration_days = ?,
+      db.prepare(`UPDATE platform_plans SET name = ?, name_ar = ?, name_en = ?, price = ?, offer_price = ?, billing_cycle = ?, duration_days = ?,
         max_active_members = ?, is_trial = ?, featured = ?, sort_order = ?, features = ?, status = ? WHERE id = ?`)
-        .run(name, nameAr, nameEn, price, cycle, duration, quota, isTrial, featured, sortOrder,
+        .run(name, nameAr, nameEn, price, offerPrice, cycle, duration, quota, isTrial, featured, sortOrder,
           JSON.stringify(Object.fromEntries(platformFeatureKeys.map((key) => [key, features[key] === true]))),
           status, planId);
       if (body.apply_to === 'existing') {

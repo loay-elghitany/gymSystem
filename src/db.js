@@ -641,7 +641,8 @@ export function createDatabase(
     ['name_ar', "TEXT NOT NULL DEFAULT ''"],
     ['name_en', "TEXT NOT NULL DEFAULT ''"],
     ['featured', 'INTEGER NOT NULL DEFAULT 0'],
-    ['sort_order', 'INTEGER NOT NULL DEFAULT 0']
+    ['sort_order', 'INTEGER NOT NULL DEFAULT 0'],
+    ['offer_price', 'REAL']
   ]) {
     if (!platformPlanColumns.some((item) => item.name === column)) {
       db.exec(`ALTER TABLE platform_plans ADD COLUMN ${column} ${definition}`);

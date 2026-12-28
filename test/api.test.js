@@ -1490,6 +1490,36 @@ test('store discounts lower net sales and trainer incentives use discounted tota
   assert.equal(report.data.revenue_breakdown.store_sales, 185);
 });
 
+test('platform plan offers persist, validate, and can be cleared', async (t) => {
+  const app = await fixture(t);
+  const admin = await app.login('admin', 'Admin123!');
+  const created = await app.request('/api/admin/platform-plans', {
+    method: 'POST', token: admin, body: {
+      name: 'Discounted plan', price: 1000, offer_price: 750,
+      billing_cycle: 'monthly', duration_days: 30, max_active_members: 50, features: {}
+    }
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.data.plan.price, 1000);
+  assert.equal(created.data.plan.offer_price, 750);
+
+  const publicPlans = await app.request('/api/public/plans');
+  assert.equal(publicPlans.status, 200);
+  const publicPlan = publicPlans.data.plans.find((plan) => plan.id === created.data.plan.id);
+  assert.equal(publicPlan.offer_price, 750);
+
+  const invalid = await app.request(`/api/admin/platform-plans/${created.data.plan.id}`, {
+    method: 'PATCH', token: admin, body: { offer_price: 1200 }
+  });
+  assert.equal(invalid.status, 400);
+
+  const cleared = await app.request(`/api/admin/platform-plans/${created.data.plan.id}`, {
+    method: 'PATCH', token: admin, body: { offer_price: null }
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.plan.offer_price, null);
+});
+
 test('platform plan feature flags block member and trainer APIs with upgrade metadata', async (t) => {
   const app = await fixture(t);
   const admin = await app.login('admin', 'Admin123!');

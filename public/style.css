@@ -451,6 +451,15 @@ html[data-theme="dark"] .renewal-banner.error { background: #45272d; }
   .plan-badge { flex: 0 0 auto; padding: 5px 9px; border-radius: 99px; color: #10251b; background: var(--accent); font-size: 10px; font-weight: 800; }
   .plan-card .plan-price { display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px; margin-top: 18px; font-size: 31px; font-weight: 900; }
   .plan-card .plan-price span { color: var(--muted); font-size: 12px; font-weight: 700; }
+  .plan-card .plan-price .plan-original-price,
+  .plan-detail-meta .plan-original-price,
+  .plan-original-price { color: var(--muted); text-decoration: line-through; font-size: 0.72em; }
+  .plan-effective-price { color: var(--primary-dark); }
+  .plan-card .plan-price .plan-offer-badge,
+  .plan-offer-badge { padding: 3px 7px; border-radius: 999px; color: #10251b !important; background: var(--accent); font-size: 10px !important; }
+  .floating-whatsapp { position: fixed; left: 20px; bottom: 20px; z-index: 900; display: inline-flex; align-items: center; gap: 8px; max-width: calc(100vw - 40px); min-height: 48px; padding: 10px 14px; border: 2px solid #ffffffd9; border-radius: 999px; color: #fff !important; background: #25d366; box-shadow: 0 10px 28px #12351a55; font-weight: 800; text-decoration: none; }
+  .floating-whatsapp:hover { background: #1ebe57; }
+  .floating-whatsapp-icon { display: grid; width: 27px; height: 27px; place-items: center; border-radius: 50%; background: #fff; color: #25d366; font-size: 16px; }
   .plan-summary { min-height: 44px; margin: 12px 0 8px; color: var(--muted); font-size: 13px; line-height: 1.6; }
   .plan-card ul { display: grid; gap: 7px; padding: 0 18px 0 0; margin: 10px 0 20px; color: var(--muted); font-size: 13px; }
   html[dir="ltr"] .plan-card ul { padding: 0 0 0 18px; }
@@ -527,6 +536,7 @@ html[data-theme="dark"] .renewal-banner.error { background: #45272d; }
     .role-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 680px) {
+    .floating-whatsapp { left: 12px; bottom: 12px; min-height: 44px; padding: 8px 12px; font-size: 13px; }
     .landing-nav { min-height: 64px; flex-wrap: wrap; }
     .landing-links { display: none; }
     .landing-tools { margin-inline-start: auto; }
