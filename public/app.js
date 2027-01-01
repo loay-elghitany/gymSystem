@@ -1940,7 +1940,7 @@ async function renderAdmin() {
         </div>
       </section>
       <section class="workspace-panel admin-panel" role="tabpanel" data-tab-panel="admin-finance" hidden>
-        <div class="grid admin-kpis">
+        <div class="grid finance-kpis">
           ${stat("إجمالي التدفقات", money(financeSummary.gross_inflows))}
           ${stat("عمولات مستحقة", money(financeSummary.accrued_commissions))}
           ${stat("المصروفات", money(financeSummary.expenses))}
@@ -1948,8 +1948,8 @@ async function renderAdmin() {
           ${stat("دفعات معلقة", money(financeRecipients.reduce((sum, r) => sum + (r.remaining || 0), 0)))}
         </div>
         ${financeSummary.deficit ? `<div class="notice error span-12">تنبيه: المصروفات تتجاوز المتبقي بعد العمولة، وصافي التجميع مقفل عند صفر.</div>` : ""}
-        <div class="grid">
-          ${card("إضافة دخل منصة", `<form id="finance-income-form" class="form-grid">
+        <div class="grid finance-grid">
+          ${card("إضافة دخل منصة", `<form id="finance-income-form" class="form-grid finance-income-form">
             <label class="field">الفئة<input name="category" required placeholder="اشتراك جيم / تجديد / دخل يدوي"></label>
             <label class="field">المبلغ الإجمالي<input name="gross_amount" type="number" min="0" step="0.01" required></label>
             <label class="field">نسبة عمولة المبيعات %<input name="commission_rate" type="number" min="0" max="100" step="0.01" value="0"></label>
@@ -1958,9 +1958,9 @@ async function renderAdmin() {
             <label class="field">الجيم المرتبط<select name="gym_id"><option value="">غير مرتبط</option>${gyms.map((g) =>
               `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("")}</select></label>
             <label class="field">التاريخ<input name="occurred_at" type="date" value="${financeMonth}-01" required></label>
-            <label class="field full">ملاحظات<input name="notes"></label>
-            <div class="notice span-12" id="finance-waterfall-preview">Gross → Commission → Remaining → Split</div>
-            <button class="button">حفظ الدخل</button>
+            <label class="field full">ملاحظات<textarea name="notes" rows="2"></textarea></label>
+            <div class="notice finance-preview" id="finance-waterfall-preview">Gross — Commission — Remaining — Split</div>
+            <button class="button finance-submit">حفظ الدخل</button>
           </form>`, "span-6")}
           ${card("إضافة مصروف منصة", `<form id="finance-expense-form" class="form-grid">
             <label class="field">الفئة<input name="category" required placeholder="Railway / Domains / AI / Salaries"></label>
@@ -1975,7 +1975,7 @@ async function renderAdmin() {
             <label class="field">النوع<select name="recipient_type"><option value="partner">شريك</option><option value="staff">موظف</option><option value="reinvestment">إعادة استثمار</option><option value="reserve">احتياطي</option><option value="custom">مخصص</option></select></label>
             <label class="field">النسبة %<input name="percentage" type="number" min="0" max="100" step="0.01" required></label>
             <button class="button">إضافة قاعدة</button></form>
-            <p class="notice ${Math.abs(financeRuleSum - 100) < 0.000001 ? "" : "error"}">مجموع النسب النشطة: ${number(financeRuleSum)}%</p>
+            <p class="notice ${Math.abs(financeRuleSum - 100) < 0.000001 ? "" : "error"}" role="status" aria-live="polite">مجموع النسب النشطة: ${number(financeRuleSum)}%</p>
             ${table(financeRules.rules || [], ["القاعدة", "المستحق", "النوع", "النسبة", "نشطة"], (r) =>
               `<tr><td>${esc(r.label)}</td><td>${esc(r.recipient_name)}</td><td>${esc(r.recipient_type)}</td><td>${number(r.percentage)}%</td><td>${r.is_active ? "نعم" : "لا"}</td></tr>`)}`
             , "span-6")}
