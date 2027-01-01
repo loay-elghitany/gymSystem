@@ -78,6 +78,30 @@ function positiveNumber(value, label, allowZero = false) {
   return number;
 }
 
+function toCents(value, label) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) fail(400, `قيمة ${label} غير صحيحة`);
+  const cents = Math.round((number + Number.EPSILON) * 100);
+  if (!Number.isSafeInteger(cents)) fail(400, `قيمة ${label} كبيرة جدًا`);
+  return cents;
+}
+
+function fromCents(cents) {
+  return cents / 100;
+}
+
+function percentCents(baseCents, percentage) {
+  const rate = Number(percentage);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) fail(400, 'النسبة غير صحيحة');
+  return Math.round(baseCents * rate / 100);
+}
+
+function validMonth(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}$/.test(value) &&
+    Number(value.slice(5, 7)) >= 1 && Number(value.slice(5, 7)) <= 12 &&
+    validDate(`${value}-01`);
+}
+
 function optionalOfferPrice(value, basePrice) {
   if (value === undefined || value === null || value === '') return null;
   const offerPrice = positiveNumber(value, 'سعر العرض', true);
@@ -1306,6 +1330,268 @@ export function createApp(options = {}) {
       }
       const updated = db.prepare('SELECT * FROM platform_plans WHERE id = ?').get(planId);
       return sendJson(response, 200, { plan: { ...updated, features: JSON.parse(updated.features) } });
+    }
+    const financeBase = '/api/admin/platform-finance';
+    if (pathname === `${financeBase}/transactions` && ['GET', 'POST'].includes(method)) {
+      requireRole(user, ['super_admin']);
+      if (method === 'GET') {
+        const rows = db.prepare(`SELECT * FROM platform_transactions
+          ORDER BY occurred_at DESC, created_at DESC`).all();
+        return sendJson(response, 200, { transactions: rows });
+      }
+      const type = body.type;
+      if (!['income', 'expense'].includes(type)) fail(400, 'نوع المعاملة غير صحيح');
+      const category = requiredText(body.category, 'تصنيف المعاملة');
+      const grossCents = toCents(body.gross_amount, 'المبلغ الإجمالي');
+      const rate = type === 'income' ? Number(body.commission_rate ?? 0) : 0;
+      if (!Number.isFinite(rate) || rate < 0 || rate > 100) fail(400, 'نسبة العمولة غير صحيحة');
+      const commissionCents = type === 'income' ? percentCents(grossCents, rate) : 0;
+      const afterCents = grossCents - commissionCents;
+      const occurredAt = body.occurred_at || new Date().toISOString().slice(0, 10);
+      if (!validDate(occurredAt.slice(0, 10))) fail(400, 'تاريخ المعاملة غير صحيح');
+      const recipientId = body.commission_recipient_id ? String(body.commission_recipient_id) : null;
+      const recipientName = body.commission_recipient_name ? requiredText(body.commission_recipient_name, 'اسم المستحق') : null;
+      const txId = id();
+      runTransaction(db, () => {
+        db.prepare(`INSERT INTO platform_transactions
+          (id,type,category,gross_amount,commission_rate,commission_amount,commission_recipient_id,
+           commission_recipient_name,net_after_commission,currency,occurred_at,gym_id,notes,receipt_ref,created_by)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(txId, type, category, fromCents(grossCents), rate, fromCents(commissionCents),
+            recipientId, recipientName, fromCents(afterCents), body.currency || 'EGP',
+            occurredAt, body.gym_id || null, String(body.notes || ''), String(body.receipt_ref || ''), user.id);
+        if (type === 'income') {
+          const rules = db.prepare(`SELECT * FROM platform_split_rules
+            WHERE is_active = 1 ORDER BY sort_order, updated_at, id`).all();
+          const insert = db.prepare(`INSERT INTO platform_transaction_splits
+            (id,transaction_id,rule_id,label,recipient_name,percentage,amount) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+          for (const rule of rules) {
+            insert.run(id(), txId, rule.id, rule.label, rule.recipient_name, rule.percentage,
+              fromCents(percentCents(afterCents, rule.percentage)));
+          }
+        }
+      });
+      return sendJson(response, 201, { transaction: db.prepare('SELECT * FROM platform_transactions WHERE id = ?').get(txId) });
+    }
+    const financeTxEdit = pathname.match(/^\/api\/admin\/platform-finance\/transactions\/([^/]+)$/);
+    if (financeTxEdit && ['PATCH', 'DELETE'].includes(method)) {
+      requireRole(user, ['super_admin']);
+      const txId = decodeURIComponent(financeTxEdit[1]);
+      const existing = db.prepare('SELECT * FROM platform_transactions WHERE id = ?').get(txId);
+      if (!existing) fail(404, 'المعاملة غير موجودة');
+      if (method === 'DELETE') {
+        runTransaction(db, () => db.prepare('DELETE FROM platform_transactions WHERE id = ?').run(txId));
+        return sendJson(response, 200, { ok: true });
+      }
+      const type = body.type ?? existing.type;
+      if (!['income', 'expense'].includes(type)) fail(400, 'نوع المعاملة غير صحيح');
+      const grossCents = body.gross_amount === undefined ? toCents(existing.gross_amount, 'المبلغ الإجمالي') :
+        toCents(body.gross_amount, 'المبلغ الإجمالي');
+      const rate = body.commission_rate === undefined ? existing.commission_rate : Number(body.commission_rate);
+      if (!Number.isFinite(rate) || rate < 0 || rate > 100) fail(400, 'نسبة العمولة غير صحيحة');
+      const commissionCents = type === 'income' ? percentCents(grossCents, rate) : 0;
+      const afterCents = grossCents - commissionCents;
+      const occurredAt = body.occurred_at ?? existing.occurred_at;
+      const calculationChanged = (body.type !== undefined && body.type !== existing.type) ||
+        (body.gross_amount !== undefined && Number(body.gross_amount) !== existing.gross_amount) ||
+        (body.commission_rate !== undefined && Number(body.commission_rate) !== existing.commission_rate);
+      if (!validDate(String(occurredAt).slice(0, 10))) fail(400, 'تاريخ المعاملة غير صحيح');
+      runTransaction(db, () => {
+        db.prepare(`UPDATE platform_transactions SET type=?,category=?,gross_amount=?,commission_rate=?,
+          commission_amount=?,commission_recipient_id=?,commission_recipient_name=?,net_after_commission=?,
+          currency=?,occurred_at=?,gym_id=?,notes=?,receipt_ref=? WHERE id=?`)
+          .run(type, body.category === undefined ? existing.category : requiredText(body.category, 'تصنيف المعاملة'),
+            fromCents(grossCents), type === 'income' ? rate : 0, fromCents(commissionCents),
+            body.commission_recipient_id === undefined ? existing.commission_recipient_id : body.commission_recipient_id || null,
+            body.commission_recipient_name === undefined ? existing.commission_recipient_name :
+              body.commission_recipient_name ? requiredText(body.commission_recipient_name, 'اسم المستحق') : null,
+            fromCents(afterCents), body.currency ?? existing.currency, occurredAt,
+            body.gym_id === undefined ? existing.gym_id : body.gym_id || null,
+            body.notes === undefined ? existing.notes : String(body.notes),
+            body.receipt_ref === undefined ? existing.receipt_ref : String(body.receipt_ref), txId);
+        if (calculationChanged) db.prepare('DELETE FROM platform_transaction_splits WHERE transaction_id = ?').run(txId);
+        if (calculationChanged && type === 'income') {
+          const rules = db.prepare(`SELECT * FROM platform_split_rules
+            WHERE is_active = 1 ORDER BY sort_order, updated_at, id`).all();
+          const insert = db.prepare(`INSERT INTO platform_transaction_splits
+            (id,transaction_id,rule_id,label,recipient_name,percentage,amount) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+          for (const rule of rules) insert.run(id(), txId, rule.id, rule.label, rule.recipient_name,
+            rule.percentage, fromCents(percentCents(afterCents, rule.percentage)));
+        }
+      });
+      return sendJson(response, 200, { transaction: db.prepare('SELECT * FROM platform_transactions WHERE id = ?').get(txId) });
+    }
+    if (pathname === `${financeBase}/split-rules` && ['GET', 'POST'].includes(method)) {
+      requireRole(user, ['super_admin']);
+      if (method === 'GET') {
+        const rules = db.prepare('SELECT * FROM platform_split_rules ORDER BY sort_order, updated_at, id').all();
+        const activeSum = rules.filter((r) => r.is_active).reduce((sum, r) => sum + r.percentage, 0);
+        return sendJson(response, 200, { rules, active_percentage_sum: activeSum,
+          warning: Math.abs(activeSum - 100) > 0.000001 ? 'مجموع النسب النشطة لا يساوي 100%' : null });
+      }
+      const percentage = Number(body.percentage);
+      if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) fail(400, 'النسبة غير صحيحة');
+      const ruleId = id();
+      db.prepare(`INSERT INTO platform_split_rules
+        (id,label,recipient_name,recipient_type,percentage,is_active,sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(ruleId, requiredText(body.label, 'اسم القاعدة'),
+        requiredText(body.recipient_name, 'اسم المستحق'), body.recipient_type || 'custom',
+        percentage, body.is_active === false ? 0 : 1, Number(body.sort_order || 0));
+      return sendJson(response, 201, { rule: db.prepare('SELECT * FROM platform_split_rules WHERE id = ?').get(ruleId) });
+    }
+    const financeRuleEdit = pathname.match(/^\/api\/admin\/platform-finance\/split-rules\/([^/]+)$/);
+    if (financeRuleEdit && ['PATCH', 'DELETE'].includes(method)) {
+      requireRole(user, ['super_admin']);
+      const ruleId = decodeURIComponent(financeRuleEdit[1]);
+      const existing = db.prepare('SELECT * FROM platform_split_rules WHERE id = ?').get(ruleId);
+      if (!existing) fail(404, 'قاعدة التوزيع غير موجودة');
+      if (method === 'DELETE') {
+        db.prepare('DELETE FROM platform_split_rules WHERE id = ?').run(ruleId);
+        return sendJson(response, 200, { ok: true });
+      }
+      const percentage = body.percentage === undefined ? existing.percentage : Number(body.percentage);
+      if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) fail(400, 'النسبة غير صحيحة');
+      const recipientType = body.recipient_type ?? existing.recipient_type;
+      if (!['partner', 'staff', 'reinvestment', 'reserve', 'custom'].includes(recipientType)) fail(400, 'نوع المستحق غير صحيح');
+      db.prepare(`UPDATE platform_split_rules SET label=?,recipient_name=?,recipient_type=?,percentage=?,
+        is_active=?,sort_order=?,updated_at=datetime('now') WHERE id=?`).run(
+        body.label === undefined ? existing.label : requiredText(body.label, 'اسم القاعدة'),
+        body.recipient_name === undefined ? existing.recipient_name : requiredText(body.recipient_name, 'اسم المستحق'),
+        recipientType, percentage, body.is_active === undefined ? existing.is_active : body.is_active ? 1 : 0,
+        body.sort_order === undefined ? existing.sort_order : Number(body.sort_order || 0), ruleId);
+      return sendJson(response, 200, { rule: db.prepare('SELECT * FROM platform_split_rules WHERE id = ?').get(ruleId) });
+    }
+    if (pathname === `${financeBase}/summary` && method === 'GET') {
+      requireRole(user, ['super_admin']);
+      const month = url.searchParams.get('month');
+      const from = url.searchParams.get('from');
+      const to = url.searchParams.get('to');
+      if (month && !validMonth(month)) fail(400, 'الشهر غير صحيح');
+      if (!month && (!validDate(from) || !validDate(to) || from > to)) fail(400, 'نطاق التاريخ غير صحيح');
+      const start = month ? `${month}-01` : from;
+      const end = month ? new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+        .toISOString().slice(0, 10) : to;
+      const incomes = db.prepare(`SELECT COALESCE(SUM(gross_amount),0) gross,
+        COALESCE(SUM(commission_amount),0) commission,
+        COALESCE(SUM(net_after_commission),0) after_commission
+        FROM platform_transactions WHERE type='income' AND substr(occurred_at,1,10) BETWEEN ? AND ?`)
+        .get(start, end);
+      const expenses = db.prepare(`SELECT category, COALESCE(SUM(gross_amount),0) amount
+        FROM platform_transactions WHERE type='expense' AND substr(occurred_at,1,10) BETWEEN ? AND ?
+        GROUP BY category ORDER BY amount DESC`).all(start, end);
+      const expenseTotal = expenses.reduce((sum, row) => sum + row.amount, 0);
+      const netPool = Math.max(0, incomes.after_commission - expenseTotal);
+      const deficit = incomes.after_commission - expenseTotal < 0;
+      const historicalSplitAmounts = db.prepare(`SELECT s.label,s.recipient_name,
+          COALESCE(SUM(s.amount),0) amount FROM platform_transaction_splits s
+        JOIN platform_transactions t ON t.id=s.transaction_id
+        WHERE t.type='income' AND substr(t.occurred_at,1,10) BETWEEN ? AND ?
+        GROUP BY s.label,s.recipient_name`).all(start, end);
+      const historicalAfter = incomes.after_commission;
+      const rules = historicalSplitAmounts.length > 0 ? historicalSplitAmounts.map((r) => ({
+        label: r.label, recipient_name: r.recipient_name,
+        recipient_type: 'custom', percentage: historicalAfter > 0 ? r.amount / historicalAfter * 100 : 0
+      })) : db.prepare(`SELECT * FROM platform_split_rules WHERE is_active=1
+        ORDER BY sort_order,updated_at,id`).all();
+      const activeSum = rules.reduce((sum, r) => sum + r.percentage, 0);
+      const splitRows = rules.map((rule) => ({
+        recipient_type: rule.recipient_type, recipient_name: rule.recipient_name,
+        label: rule.label, percentage: rule.percentage,
+        owed: netPool * rule.percentage / 100
+      }));
+      const payouts = db.prepare(`SELECT recipient_type,recipient_name,SUM(amount) paid
+        FROM platform_payouts WHERE period_month=? GROUP BY recipient_type,recipient_name`)
+        .all(month || `${start}_${end}`);
+      const commissions = db.prepare(`SELECT commission_recipient_name recipient_name,
+        COALESCE(SUM(commission_amount),0) owed FROM platform_transactions
+        WHERE type='income' AND commission_amount>0 AND substr(occurred_at,1,10) BETWEEN ? AND ?
+        GROUP BY commission_recipient_name`).all(start, end);
+      const recipientRows = [
+        ...commissions.map((r) => ({ recipient_type: 'sales_rep', recipient_name: r.recipient_name || 'غير محدد',
+          label: 'عمولة مبيعات', owed: r.owed, paid: payouts.find((p) => p.recipient_type === 'sales_rep' &&
+            p.recipient_name === (r.recipient_name || 'غير محدد'))?.paid || 0 })),
+        ...splitRows.map((r) => ({ ...r, paid: payouts.find((p) => p.recipient_type === r.recipient_type &&
+          p.recipient_name === r.recipient_name)?.paid || 0 }))
+      ].map((r) => ({ ...r, remaining: Math.max(0, r.owed - r.paid) }));
+      return sendJson(response, 200, { period: { start, end, month }, gross_inflows: incomes.gross,
+        accrued_commissions: incomes.commission, post_commission_inflows: incomes.after_commission,
+        expenses: expenseTotal, expense_breakdown: expenses, net_pool: netPool, deficit,
+        active_percentage_sum: activeSum, warning: Math.abs(activeSum - 100) > 0.000001 ?
+          'مجموع النسب النشطة لا يساوي 100%' : null, recipients: recipientRows });
+    }
+    if (pathname === `${financeBase}/settlements/pay` && method === 'POST') {
+      requireRole(user, ['super_admin']);
+      const month = body.period_month;
+      if (!validMonth(month)) fail(400, 'الشهر غير صحيح');
+      if (!Array.isArray(body.recipients) || !body.recipients.length) fail(400, 'المستحقون مطلوبون');
+      const start = `${month}-01`;
+      const end = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+        .toISOString().slice(0, 10);
+      runTransaction(db, () => {
+        const insert = db.prepare(`INSERT INTO platform_payouts
+          (id,recipient_type,recipient_name,amount,period_month,period_start,period_end,notes,created_by)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        for (const r of body.recipients) {
+          const amountCents = toCents(r.amount, 'المبلغ المدفوع');
+          if (!['sales_rep', 'partner', 'staff', 'reinvestment', 'reserve', 'custom'].includes(r.recipient_type))
+            fail(400, 'نوع المستحق غير صحيح');
+          if (amountCents <= 0) fail(400, 'المبلغ المدفوع يجب أن يكون أكبر من صفر');
+          insert.run(id(), r.recipient_type, requiredText(r.recipient_name, 'اسم المستحق'),
+            fromCents(amountCents), month, start, end, String(r.notes || ''), user.id);
+        }
+      });
+      return sendJson(response, 201, { ok: true });
+    }
+    if (pathname === `${financeBase}/export.csv` && method === 'GET') {
+      requireRole(user, ['super_admin']);
+      const month = url.searchParams.get('month');
+      if (url.searchParams.get('statement') === '1') {
+        const start = `${month}-01`;
+        const end = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0))
+          .toISOString().slice(0, 10);
+        const commissions = db.prepare(`SELECT commission_recipient_name recipient_name,
+          COALESCE(SUM(commission_amount),0) owed FROM platform_transactions
+          WHERE type='income' AND commission_amount>0 AND substr(occurred_at,1,10) BETWEEN ? AND ?
+          GROUP BY commission_recipient_name`).all(start, end);
+        const rules = db.prepare(`SELECT recipient_type,recipient_name,label,percentage
+          FROM platform_split_rules WHERE is_active=1 ORDER BY sort_order`).all();
+        const after = db.prepare(`SELECT COALESCE(SUM(net_after_commission),0) total
+          FROM platform_transactions WHERE type='income' AND substr(occurred_at,1,10) BETWEEN ? AND ?`)
+          .get(start, end).total;
+        const expenses = db.prepare(`SELECT COALESCE(SUM(gross_amount),0) total
+          FROM platform_transactions WHERE type='expense' AND substr(occurred_at,1,10) BETWEEN ? AND ?`)
+          .get(start, end).total;
+        const netPool = Math.max(0, after - expenses);
+        const rows = [
+          ...commissions.map((r) => ({ recipient_type: 'sales_rep', recipient_name: r.recipient_name || 'غير محدد',
+            label: 'عمولة مبيعات', owed: r.owed })),
+          ...rules.map((r) => ({ ...r, owed: netPool * r.percentage / 100 }))
+        ];
+        const payouts = db.prepare(`SELECT recipient_type,recipient_name,SUM(amount) paid
+          FROM platform_payouts WHERE period_month=? GROUP BY recipient_type,recipient_name`).all(month);
+        const csv = ['recipient_type,recipient_name,label,owed,paid,remaining',
+          ...rows.map((r) => {
+            const paid = payouts.find((p) => p.recipient_type === r.recipient_type &&
+              p.recipient_name === r.recipient_name)?.paid || 0;
+            return [r.recipient_type,r.recipient_name,r.label || '',r.owed,paid,Math.max(0,r.owed-paid)]
+              .map((v) => `"${String(v).replaceAll('"','""')}"`).join(',');
+          })].join('\n');
+        response.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
+          'content-disposition': `attachment; filename="platform-statement-${month}.csv"` });
+        response.end(csv);
+        return;
+      }
+      const rows = month ? db.prepare(`SELECT * FROM platform_transactions
+        WHERE substr(occurred_at,1,7)=? ORDER BY occurred_at`).all(month) :
+        db.prepare('SELECT * FROM platform_transactions ORDER BY occurred_at').all();
+      const csv = ['id,type,category,gross_amount,commission_rate,commission_amount,commission_recipient_name,net_after_commission,occurred_at',
+        ...rows.map((r) => [r.id,r.type,r.category,r.gross_amount,r.commission_rate,r.commission_amount,
+          r.commission_recipient_name || '',r.net_after_commission,r.occurred_at].map((v) =>
+            `"${String(v).replaceAll('"','""')}"`).join(','))].join('\n');
+      response.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': `attachment; filename="platform-finance-${month || 'all'}.csv"` });
+      response.end(csv);
+      return;
     }
     if (pathname === '/api/admin/settings' && method === 'GET') {
       requireRole(user, ['super_admin']);

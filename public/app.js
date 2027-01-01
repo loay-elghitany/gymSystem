@@ -29,6 +29,7 @@ const ar = {
     rejected: "لم يتم قبول الحضور"
   }
 };
+let currentFinanceRules = [];
 
 const app = document.querySelector("#app");
 const YOUTUBE_PLAYLIST_URL = "https://youtube.com/playlist?list=PLSEnQTFFLUwE&si=q3clO-hozHgoKRSc";
@@ -1766,8 +1767,12 @@ async function renderMember() {
 }
 
 async function renderAdmin() {
-  const [result, platformPlanResult, settings] = await Promise.all([
-    api("/api/admin/gyms"), api("/api/admin/platform-plans"), api("/api/admin/settings")
+  const financeMonth = localStorage.getItem("finance_month") || new Date().toISOString().slice(0, 7);
+  const [result, platformPlanResult, settings, financeSummary, financeRules, financeTransactions] = await Promise.all([
+    api("/api/admin/gyms"), api("/api/admin/platform-plans"), api("/api/admin/settings"),
+    api(`/api/admin/platform-finance/summary?month=${financeMonth}`),
+    api("/api/admin/platform-finance/split-rules"),
+    api("/api/admin/platform-finance/transactions")
   ]);
   const gyms = result.gyms;
   const platformPlans = platformPlanResult.plans;
@@ -1797,6 +1802,9 @@ async function renderAdmin() {
     return gym.renewal_days <= 30 || (!limit || gym.active_member_count / limit >= 0.9);
   });
   const stats = dashboard.stats || {};
+  const financeRecipients = financeSummary.recipients || [];
+  const financeRuleSum = financeRules.active_percentage_sum || 0;
+  currentFinanceRules = financeRules.rules || [];
   return `
     <div class="span-12 workspace admin-workspace" data-tab-root="admin-workspace">
       <nav class="workspace-tabs" role="tablist" aria-label="مساحة مدير المنصة">
@@ -1804,6 +1812,7 @@ async function renderAdmin() {
         <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-gyms">الجيمات والحصص</button>
         <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-create">إنشاء جيم</button>
         <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-plans">خطط المنصة</button>
+        <button class="workspace-tab" role="tab" aria-selected="false" data-tab="admin-finance">التمويل والتوزيع</button>
       </nav>
       <section class="workspace-panel active admin-panel" role="tabpanel" data-tab-panel="admin-overview">
         <div class="grid admin-kpis">
@@ -1928,6 +1937,59 @@ async function renderAdmin() {
                   aria-label="${localeText("نقل الخطة إلى أسفل", language)}">${localeText("للأسفل", language)}</button>
               </div></td></tr>`;
             })}`, "span-12")}
+        </div>
+      </section>
+      <section class="workspace-panel admin-panel" role="tabpanel" data-tab-panel="admin-finance" hidden>
+        <div class="grid admin-kpis">
+          ${stat("إجمالي التدفقات", money(financeSummary.gross_inflows))}
+          ${stat("عمولات مستحقة", money(financeSummary.accrued_commissions))}
+          ${stat("المصروفات", money(financeSummary.expenses))}
+          ${stat("صافي التجميع", money(financeSummary.net_pool))}
+          ${stat("دفعات معلقة", money(financeRecipients.reduce((sum, r) => sum + (r.remaining || 0), 0)))}
+        </div>
+        ${financeSummary.deficit ? `<div class="notice error span-12">تنبيه: المصروفات تتجاوز المتبقي بعد العمولة، وصافي التجميع مقفل عند صفر.</div>` : ""}
+        <div class="grid">
+          ${card("إضافة دخل منصة", `<form id="finance-income-form" class="form-grid">
+            <label class="field">الفئة<input name="category" required placeholder="اشتراك جيم / تجديد / دخل يدوي"></label>
+            <label class="field">المبلغ الإجمالي<input name="gross_amount" type="number" min="0" step="0.01" required></label>
+            <label class="field">نسبة عمولة المبيعات %<input name="commission_rate" type="number" min="0" max="100" step="0.01" value="0"></label>
+            <label class="field">اسم مندوب المبيعات<input name="commission_recipient_name"></label>
+            <label class="field">معرف المندوب<input name="commission_recipient_id"></label>
+            <label class="field">الجيم المرتبط<select name="gym_id"><option value="">غير مرتبط</option>${gyms.map((g) =>
+              `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("")}</select></label>
+            <label class="field">التاريخ<input name="occurred_at" type="date" value="${financeMonth}-01" required></label>
+            <label class="field full">ملاحظات<input name="notes"></label>
+            <div class="notice span-12" id="finance-waterfall-preview">Gross → Commission → Remaining → Split</div>
+            <button class="button">حفظ الدخل</button>
+          </form>`, "span-6")}
+          ${card("إضافة مصروف منصة", `<form id="finance-expense-form" class="form-grid">
+            <label class="field">الفئة<input name="category" required placeholder="Railway / Domains / AI / Salaries"></label>
+            <label class="field">المبلغ<input name="gross_amount" type="number" min="0" step="0.01" required></label>
+            <label class="field">التاريخ<input name="occurred_at" type="date" value="${financeMonth}-01" required></label>
+            <label class="field full">ملاحظات<input name="notes"></label>
+            <button class="button">حفظ المصروف</button>
+          </form>`, "span-6")}
+          ${card("قواعد التوزيع", `<form id="finance-rule-form" class="form-grid">
+            <label class="field">الاسم<input name="label" required></label>
+            <label class="field">اسم المستحق<input name="recipient_name" required></label>
+            <label class="field">النوع<select name="recipient_type"><option value="partner">شريك</option><option value="staff">موظف</option><option value="reinvestment">إعادة استثمار</option><option value="reserve">احتياطي</option><option value="custom">مخصص</option></select></label>
+            <label class="field">النسبة %<input name="percentage" type="number" min="0" max="100" step="0.01" required></label>
+            <button class="button">إضافة قاعدة</button></form>
+            <p class="notice ${Math.abs(financeRuleSum - 100) < 0.000001 ? "" : "error"}">مجموع النسب النشطة: ${number(financeRuleSum)}%</p>
+            ${table(financeRules.rules || [], ["القاعدة", "المستحق", "النوع", "النسبة", "نشطة"], (r) =>
+              `<tr><td>${esc(r.label)}</td><td>${esc(r.recipient_name)}</td><td>${esc(r.recipient_type)}</td><td>${number(r.percentage)}%</td><td>${r.is_active ? "نعم" : "لا"}</td></tr>`)}`
+            , "span-6")}
+          ${card("كشف وتسوية الشهر", `<div class="form-grid">
+            <label class="field">الشهر<input id="finance-month" type="month" value="${financeMonth}"></label>
+            <a class="button secondary" href="/api/admin/platform-finance/export.csv?month=${financeMonth}">تصدير المعاملات CSV</a>
+            <a class="button secondary" href="/api/admin/platform-finance/export.csv?month=${financeMonth}&statement=1">تصدير كشف الشهر CSV</a>
+            <button type="button" class="button" data-finance-pay-all>دفع كل المستحقات المتبقية</button>
+          </div>
+          ${financeSummary.warning ? `<p class="notice error">${esc(financeSummary.warning)}</p>` : ""}
+          ${table(financeRecipients, ["المستحق", "النوع", "مستحق", "مدفوع", "متبقي"], (r) =>
+            `<tr><td>${esc(r.recipient_name)}</td><td>${esc(r.recipient_type)}</td><td>${money(r.owed)}</td><td>${money(r.paid)}</td>
+            <td>${money(r.remaining)} ${r.remaining > 0 ? `<button type="button" class="button small" data-finance-pay data-type="${esc(r.recipient_type)}" data-name="${esc(r.recipient_name)}" data-amount="${r.remaining}">دفع</button>` : ""}</td></tr>`)}
+          <p class="hint">السجل: ${financeTransactions.transactions.length} معاملة منصة.</p>`, "span-6")}
         </div>
       </section>
     </div>`;
@@ -2588,6 +2650,72 @@ function bindForms() {
     data.platform_plan_id = data.platform_plan_id || null;
     await submitForm(() => api("/api/admin/gyms", { method: "POST", body: data }));
   });
+  document.querySelector("#finance-income-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    data.gross_amount = Number(data.gross_amount);
+    data.commission_rate = Number(data.commission_rate || 0);
+    data.commission_recipient_id = data.commission_recipient_id || null;
+    data.commission_recipient_name = data.commission_recipient_name || null;
+    data.gym_id = data.gym_id || null;
+    await submitForm(() => api("/api/admin/platform-finance/transactions", {
+      method: "POST", body: { ...data, type: "income", currency: "EGP" }
+    }));
+  });
+  document.querySelector("#finance-expense-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    data.gross_amount = Number(data.gross_amount);
+    await submitForm(() => api("/api/admin/platform-finance/transactions", {
+      method: "POST", body: { ...data, type: "expense", currency: "EGP" }
+    }));
+  });
+  document.querySelector("#finance-rule-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+    data.percentage = Number(data.percentage);
+    data.sort_order = 0;
+    await submitForm(() => api("/api/admin/platform-finance/split-rules", { method: "POST", body: data }));
+  });
+  document.querySelectorAll("[data-finance-pay]").forEach((button) => button.addEventListener("click", async () => {
+    const month = localStorage.getItem("finance_month") || new Date().toISOString().slice(0, 7);
+    await submitForm(() => api("/api/admin/platform-finance/settlements/pay", {
+      method: "POST", body: { period_month: month, recipients: [{
+        recipient_type: button.dataset.type, recipient_name: button.dataset.name,
+        amount: Number(button.dataset.amount)
+      }] }
+    }));
+  }));
+  document.querySelector("[data-finance-pay-all]")?.addEventListener("click", async () => {
+    const month = localStorage.getItem("finance_month") || new Date().toISOString().slice(0, 7);
+    const recipients = [...document.querySelectorAll("[data-finance-pay]")].map((button) => ({
+      recipient_type: button.dataset.type, recipient_name: button.dataset.name,
+      amount: Number(button.dataset.amount)
+    }));
+    if (!recipients.length) return toast("لا توجد مستحقات معلقة");
+    await submitForm(() => api("/api/admin/platform-finance/settlements/pay", {
+      method: "POST", body: { period_month: month, recipients }
+    }));
+  });
+  document.querySelector("#finance-month")?.addEventListener("change", async (event) => {
+    localStorage.setItem("finance_month", event.currentTarget.value);
+    await renderDashboard();
+  });
+  const preview = document.querySelector("#finance-waterfall-preview");
+  const incomeForm = document.querySelector("#finance-income-form");
+  const updatePreview = () => {
+    if (!preview || !incomeForm) return;
+    const gross = Number(incomeForm.elements.namedItem("gross_amount").value || 0);
+    const rate = Number(incomeForm.elements.namedItem("commission_rate").value || 0);
+    const commission = gross * rate / 100;
+    const after = gross - commission;
+    preview.textContent = `Gross ${money(gross)} → Commission ${money(commission)} → Remaining ${money(after)} → Split: ${
+      currentFinanceRules.filter((r) => r.is_active).map((r) =>
+        `${r.label} ${number(r.percentage)}% (${money(after * r.percentage / 100)})`).join(" · ")}`;
+  };
+  incomeForm?.querySelectorAll("[name='gross_amount'],[name='commission_rate']")
+    .forEach((input) => input.addEventListener("input", updatePreview));
+  updatePreview();
   document.querySelector("#gym-edit-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));

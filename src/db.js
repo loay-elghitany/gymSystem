@@ -77,6 +77,59 @@ export function createDatabase(
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'activated', 'cancelled')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS platform_transactions (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
+      category TEXT NOT NULL,
+      gross_amount REAL NOT NULL CHECK (gross_amount >= 0),
+      commission_rate REAL NOT NULL DEFAULT 0 CHECK (commission_rate >= 0 AND commission_rate <= 100),
+      commission_amount REAL NOT NULL DEFAULT 0 CHECK (commission_amount >= 0),
+      commission_recipient_id TEXT,
+      commission_recipient_name TEXT,
+      net_after_commission REAL NOT NULL DEFAULT 0 CHECK (net_after_commission >= 0),
+      currency TEXT NOT NULL DEFAULT 'EGP',
+      occurred_at TEXT NOT NULL,
+      gym_id TEXT REFERENCES gyms(id) ON DELETE SET NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      receipt_ref TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS platform_split_rules (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      recipient_name TEXT NOT NULL,
+      recipient_type TEXT NOT NULL CHECK (recipient_type IN ('partner', 'staff', 'reinvestment', 'reserve', 'custom')),
+      percentage REAL NOT NULL CHECK (percentage >= 0 AND percentage <= 100),
+      is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS platform_transaction_splits (
+      id TEXT PRIMARY KEY,
+      transaction_id TEXT NOT NULL REFERENCES platform_transactions(id) ON DELETE CASCADE,
+      rule_id TEXT REFERENCES platform_split_rules(id) ON DELETE SET NULL,
+      label TEXT NOT NULL,
+      recipient_name TEXT NOT NULL,
+      percentage REAL NOT NULL CHECK (percentage >= 0 AND percentage <= 100),
+      amount REAL NOT NULL CHECK (amount >= 0)
+    );
+    CREATE TABLE IF NOT EXISTS platform_payouts (
+      id TEXT PRIMARY KEY,
+      recipient_type TEXT NOT NULL CHECK (recipient_type IN ('sales_rep', 'partner', 'staff', 'reinvestment', 'reserve', 'custom')),
+      recipient_name TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount >= 0),
+      period_month TEXT NOT NULL,
+      period_start TEXT NOT NULL,
+      period_end TEXT NOT NULL,
+      paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+      notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_platform_transactions_occurred ON platform_transactions(occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_platform_transactions_type ON platform_transactions(type, occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_platform_transaction_splits_tx ON platform_transaction_splits(transaction_id);
+    CREATE INDEX IF NOT EXISTS idx_platform_payouts_period ON platform_payouts(period_month, recipient_name);
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       gym_id TEXT REFERENCES gyms(id),
@@ -622,6 +675,29 @@ export function createDatabase(
     CREATE INDEX IF NOT EXISTS idx_payroll_adjustments_month ON payroll_adjustments(gym_id, payroll_month, staff_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_date ON operating_expenses(gym_id, expense_date);
   `);
+  const payoutSql = db.prepare(`SELECT sql FROM sqlite_master
+    WHERE type='table' AND name='platform_payouts'`).get()?.sql || '';
+  if (payoutSql && !payoutSql.includes("'custom'")) {
+    db.exec(`CREATE TABLE platform_payouts_migrated (
+        id TEXT PRIMARY KEY,
+        recipient_type TEXT NOT NULL CHECK (recipient_type IN ('sales_rep', 'partner', 'staff', 'reinvestment', 'reserve', 'custom')),
+        recipient_name TEXT NOT NULL,
+        amount REAL NOT NULL CHECK (amount >= 0),
+        period_month TEXT NOT NULL,
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+        notes TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL
+      );
+      INSERT INTO platform_payouts_migrated
+        (id,recipient_type,recipient_name,amount,period_month,period_start,period_end,paid_at,notes,created_by)
+      SELECT id,recipient_type,recipient_name,amount,period_month,period_start,period_end,paid_at,notes,created_by
+      FROM platform_payouts;
+      DROP TABLE platform_payouts;
+      ALTER TABLE platform_payouts_migrated RENAME TO platform_payouts;
+      CREATE INDEX IF NOT EXISTS idx_platform_payouts_period ON platform_payouts(period_month, recipient_name);`);
+  }
   const workoutColumns = db.prepare('PRAGMA table_info(workout_exercises)').all();
   const planColumns = db.prepare('PRAGMA table_info(plans)').all();
   const gymColumns = db.prepare('PRAGMA table_info(gyms)').all();
